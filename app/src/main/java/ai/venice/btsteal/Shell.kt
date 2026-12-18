@@ -6,6 +6,15 @@ import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 object Shell {
+    private val newProcessMethod by lazy {
+        Shizuku::class.java.getDeclaredMethod(
+            "newProcess",
+            Array<String>::class.java,
+            Array<String>::class.java,
+            String::class.java
+        ).apply { isAccessible = true }
+    }
+
     fun pingBinder(): Boolean = Shizuku.pingBinder()
 
     fun checkPermission(): Boolean =
@@ -17,7 +26,7 @@ object Shell {
 
     fun run(command: String): String {
         if (!checkPermission()) return "Shizuku permission unavailable"
-        val process = Shizuku.newProcess(arrayOf("sh", "-c", command), null, null)
+        val process = newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
         val stdout = BufferedReader(InputStreamReader(process.inputStream)).readText()
         val stderr = BufferedReader(InputStreamReader(process.errorStream)).readText()
         process.waitFor(15, TimeUnit.SECONDS)

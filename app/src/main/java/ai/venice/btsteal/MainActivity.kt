@@ -260,7 +260,7 @@ class MainActivity : AppCompatActivity() {
             log("Bluetooth: adapter unavailable")
             return
         }
-        val device = adapter.remoteDevice(mac)
+        val device = adapter.getRemoteDevice(mac)
         if (a2dp) connector.connectA2dp(device)
         if (hfp) connector.connectHfp(device)
     }
@@ -296,7 +296,7 @@ class MainActivity : AppCompatActivity() {
         }
         action("Force-pair") {
             val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                ?.remoteDevice(entry.mac)
+                ?.getRemoteDevice(entry.mac)
             if (device?.bondState != BluetoothDevice.BOND_BONDED) {
                 device?.createBond()
             }

@@ -59,7 +59,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     fun connectGatt(mac: String) {
-        val device = adapter?.remoteDevice(mac) ?: run {
+        val device = adapter?.getRemoteDevice(mac) ?: run {
             log("BLE: no Bluetooth adapter")
             return
         }
