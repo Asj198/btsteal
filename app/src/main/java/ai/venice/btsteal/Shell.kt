@@ -1,8 +1,6 @@
 package ai.venice.btsteal
 
 import rikka.shizuku.Shizuku
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 object Shell {
@@ -26,13 +24,39 @@ object Shell {
 
     fun run(command: String): String {
         if (!checkPermission()) return "Shizuku permission unavailable"
-        val process = newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-        val stdout = BufferedReader(InputStreamReader(process.inputStream)).readText()
-        val stderr = BufferedReader(InputStreamReader(process.errorStream)).readText()
-        process.waitFor(15, TimeUnit.SECONDS)
-        val exit = process.exitValueOrZero()
-        return listOf(stdout, stderr).filter { it.isNotBlank() }
-            .joinToString("\n").ifBlank { "exit=$exit" }
+        val process = try {
+            newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+        } catch (e: Exception) {
+            return "spawn failed: ${e.javaClass.simpleName}"
+        }
+        val out = StringBuilder()
+        val err = StringBuilder()
+        val drain = Thread {
+            try {
+                process.inputStream.bufferedReader().lineSequence().forEach { out.appendLine(it) }
+            } catch (_: Exception) {
+            }
+            try {
+                process.errorStream.bufferedReader().lineSequence().forEach { err.appendLine(it) }
+            } catch (_: Exception) {
+            }
+        }
+        drain.isDaemon = true
+        drain.start()
+        drain.join(15_000)
+        val finished = try {
+            process.waitFor(500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!finished) {
+            process.destroy()
+            return "timeout: $command\n$out"
+        }
+        return listOf(out.toString(), err.toString())
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+            .ifBlank { "exit=${process.exitValue()}" }
     }
 
     fun addListener(listener: Shizuku.OnRequestPermissionResultListener) =
@@ -40,12 +64,4 @@ object Shell {
 
     fun removeListener(listener: Shizuku.OnRequestPermissionResultListener) =
         Shizuku.removeRequestPermissionResultListener(listener)
-
-    private fun Process.exitValueOrZero(): Int =
-        try {
-            exitValue()
-        } catch (_: IllegalThreadStateException) {
-            destroy()
-            -1
-        }
 }
