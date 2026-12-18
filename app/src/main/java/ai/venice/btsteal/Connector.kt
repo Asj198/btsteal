@@ -445,24 +445,4 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 .distinct()
                 .toList()
     }
-}         }
-            if (index + 1 < attempts) {
-                try {
-                    Thread.sleep(2500)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return
-                }
-            }
-        }
-    }
-
-    companion object {
-        fun parseCacheAddresses(output: String): List<String> =
-            Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}", RegexOption.IGNORE_CASE)
-                .findAll(output)
-                .map { it.value.uppercase() }
-                .distinct()
-                .toList()
-    }
 }
