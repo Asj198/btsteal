@@ -78,6 +78,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val scanStoppedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != ScanService.ACTION_SCAN_STOPPED) return
+            if (!scanRunning) return
+            scanRunning = false
+            scanButton.text = getString(R.string.scan_start)
+            log("Scanning auto-stopped after 60 s")
+        }
+    }
+
     private val connectionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
@@ -156,12 +166,14 @@ class MainActivity : AppCompatActivity() {
         try {
             unregisterReceiver(serviceReceiver)
         } catch (_: IllegalArgumentException) {
-            // Receiver was already unregistered.
+        }
+        try {
+            unregisterReceiver(scanStoppedReceiver)
+        } catch (_: IllegalArgumentException) {
         }
         try {
             unregisterReceiver(connectionReceiver)
         } catch (_: IllegalArgumentException) {
-            // Receiver was already unregistered.
         }
         Shell.removeListener(permissionListener)
         super.onDestroy()
@@ -173,6 +185,12 @@ class MainActivity : AppCompatActivity() {
             registerReceiver(serviceReceiver, serviceFilter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(serviceReceiver, serviceFilter)
+        }
+        val stoppedFilter = IntentFilter(ScanService.ACTION_SCAN_STOPPED)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(scanStoppedReceiver, stoppedFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(scanStoppedReceiver, stoppedFilter)
         }
         val connectionFilter = IntentFilter().apply {
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
@@ -216,17 +234,12 @@ class MainActivity : AppCompatActivity() {
         emptyState.visibility = View.VISIBLE
         ScanService.start(this)
         log("Scanning started")
-        mainHandler.postDelayed({
-            if (scanRunning) {
-                log("Scanning auto-stopped after 60 s")
-            }
-        }, 60_000)
     }
 
     private fun stopScan() {
         scanRunning = false
         scanButton.text = getString(R.string.scan_start)
-        startService(Intent(this, ScanService::class.java).setAction(ScanService.ACTION_STOP_SCAN))
+        ScanService.stop(this)
         log("Scanning stopped")
     }
 
@@ -246,6 +259,174 @@ class MainActivity : AppCompatActivity() {
             merged[mac] = entry
         }
         val sorted = merged.values.sortedWith(
+            compareByDescending<DeviceEntry> { it.bonded }
+                .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }
+                .thenByDescending { it.lastSeen }
+        )
+        adapter.submit(sorted)
+        emptyState.visibility = if (sorted.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun connectByMac(mac: String, a2dp: Boolean = false, hfp: Boolean = false) {
+        val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (adapter == null) {
+            log("Bluetooth: adapter unavailable")
+            return
+        }
+        val device = adapter.getRemoteDevice(mac)
+        if (a2dp) connector.connectA2dp(device)
+        if (hfp) connector.connectHfp(device)
+    }
+
+    private fun showDeviceSheet(entry: DeviceEntry) {
+        val dialog = BottomSheetDialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+            addView(TextView(context).apply {
+                text = entry.name
+                textSize = 18f
+            })
+        }
+        fun action(title: String, onClick: () -> Unit) {
+            sheet.addView(MaterialButton(this).apply {
+                text = title
+                setOnClickListener {
+                    onClick()
+                    dialog.dismiss()
+                }
+            })
+        }
+        action("Steal audio") {
+            val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                ?.getRemoteDevice(entry.mac)
+            if (device != null) connector.steal(device)
+        }
+        action("Copy MAC") {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Bluetooth MAC", entry.mac))
+            Toast.makeText(this, "MAC copied", Toast.LENGTH_SHORT).show()
+        }
+        action("Forget") {
+            repo.forget(entry.mac)
+            visible.remove(entry.mac.uppercase())
+            updateUi()
+        }
+        action("Force-pair") {
+            val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                ?.getRemoteDevice(entry.mac)
+            if (device?.bondState != BluetoothDevice.BOND_BONDED) {
+                device?.createBond()
+            }
+            log("Force-pair requested for ${entry.mac}")
+        }
+        dialog.setContentView(sheet)
+        dialog.show()
+    }
+
+    private fun showOverflow(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add("Shizuku permission")
+        popup.menu.add("Steal best bonded")
+        popup.menu.add("Refresh Bluetooth cache")
+        popup.menu.add("Clear log")
+        popup.setOnMenuItemClickListener { item: MenuItem ->
+            when (item.title) {
+                "Shizuku permission" -> Shell.requestPermission(4242)
+                "Steal best bonded" -> stealBest()
+                "Refresh Bluetooth cache" -> mergeCacheAddresses()
+                "Clear log" -> {
+                    logLines.clear()
+                    logPane.text = ""
+                }
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun stealBest() {
+        val target = repo.all().filter { it.bonded }
+            .sortedByDescending { if (it.currentlyVisible) it.rssi else -127 }
+            .firstOrNull()
+        if (target == null) {
+            log("STEAL: no bonded speakers saved")
+            Toast.makeText(this, "No bonded speakers saved", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+            ?.getRemoteDevice(target.mac)
+        if (device != null) connector.steal(device)
+    }
+
+    private fun mergeCacheAddresses() {
+        if (!Shell.checkPermission()) {
+            log("Shizuku unavailable; cache not refreshed")
+            updateShizukuStatus(false)
+            return
+        }
+        Thread {
+            val output = Shell.run("dumpsys bluetooth_manager")
+            val addresses = Connector.parseCacheAddresses(output)
+            mainHandler.post {
+                addresses.forEach { mac ->
+                    val entry = visible[mac] ?: repo.all().firstOrNull { it.mac.equals(mac, true) }
+                        ?: DeviceEntry(mac = mac, name = "Cached speaker", transport = "cache")
+                    entry.transport = "cache"
+                    entry.currentlyVisible = false
+                    repo.persist(entry)
+                    visible[mac] = entry
+                }
+                scheduleUiUpdate()
+                log("Bluetooth cache: ${addresses.size} address(es)")
+            }
+        }.start()
+    }
+
+    private fun resetBluetooth() {
+        log("RESET BT requested")
+        if (!Shell.checkPermission()) {
+            log("RESET BT needs Shizuku permission")
+            Shell.requestPermission(4242)
+            return
+        }
+        Thread {
+            val output = Shell.run("svc bluetooth disable; sleep 1; svc bluetooth enable")
+            mainHandler.post {
+                log("RESET BT: ${output.replace('\n', ' ')}")
+                mainHandler.postDelayed({ mergeCacheAddresses() }, 4000)
+            }
+        }.start()
+    }
+
+    private fun updateShizukuStatus(granted: Boolean = Shell.checkPermission()) {
+        shizukuChip.text = if (granted) "Shizuku: granted" else {
+            if (Shell.pingBinder()) "Shizuku: denied" else "Shizuku: off"
+        }
+        if (granted) log("Shizuku: granted")
+    }
+
+    private fun log(message: String) {
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val line = "$stamp $message"
+        mainHandler.post {
+            logLines += line
+            while (logLines.size > 300) logLines.removeAt(0)
+            logPane.text = logLines.joinToString("\n")
+            val scroll = logPane.layout?.height ?: 0
+            if (scroll > 0) {
+                val amount = logPane.layout.getLineTop(logPane.lineCount) - logPane.height
+                if (amount > 0) logPane.scrollTo(0, amount)
+            }
+        }
+    }
+
+    private fun copyLog() {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("BtSteal log", logLines.joinToString("\n")))
+        Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
+    }
+}
             compareByDescending<DeviceEntry> { it.bonded }
                 .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }
                 .thenByDescending { it.lastSeen }
