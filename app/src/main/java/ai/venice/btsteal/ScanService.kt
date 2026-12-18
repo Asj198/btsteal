@@ -24,6 +24,7 @@ import androidx.lifecycle.LifecycleService
 class ScanService : LifecycleService() {
     companion object {
         const val ACTION_STOP_SCAN = "ai.venice.btsteal.action.STOP_SCAN"
+        const val ACTION_SCAN_STOPPED = "ai.venice.btsteal.action.SCAN_STOPPED"
         const val ACTION_DEVICE = "ai.venice.btsteal.action.DEVICE"
         const val EXTRA_MAC = "mac"
         const val EXTRA_NAME = "name"
@@ -38,6 +39,10 @@ class ScanService : LifecycleService() {
             } else {
                 context.startService(intent)
             }
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, ScanService::class.java).setAction(ACTION_STOP_SCAN))
         }
     }
 
@@ -65,6 +70,9 @@ class ScanService : LifecycleService() {
 
     private val stopScanRunnable = Runnable {
         stopScanning()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        sendBroadcast(Intent(ACTION_SCAN_STOPPED).setPackage(packageName))
+        stopSelf()
     }
 
     override fun onCreate() {
@@ -77,6 +85,7 @@ class ScanService : LifecycleService() {
         if (intent?.action == ACTION_STOP_SCAN) {
             stopScanning()
             stopForeground(STOP_FOREGROUND_REMOVE)
+            sendBroadcast(Intent(ACTION_SCAN_STOPPED).setPackage(packageName))
             stopSelf()
             return START_NOT_STICKY
         }
@@ -121,7 +130,6 @@ class ScanService : LifecycleService() {
                 val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
                 adapter?.bluetoothLeScanner?.stopScan(leCallback)
             } catch (_: SecurityException) {
-                // Bluetooth permission was revoked while scanning.
             }
             scannerRunning = false
         }
@@ -130,9 +138,7 @@ class ScanService : LifecycleService() {
                 unregisterReceiver(classicReceiver)
                 getSystemBluetoothManager().cancelDiscovery()
             } catch (_: SecurityException) {
-                // Bluetooth permission was revoked while scanning.
             } catch (_: IllegalArgumentException) {
-                // Receiver was already stopped.
             }
             classicRunning = false
         }
