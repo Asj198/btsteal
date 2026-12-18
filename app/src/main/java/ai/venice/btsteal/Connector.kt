@@ -12,9 +12,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.util.Log
+import android.widget.Toast
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -99,6 +103,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         log("STEAL: ${device.address}")
         adapter?.cancelDiscovery()
         ScanService.stop(context)
+        closeGatt()
         ensureBonded(device) {
             getA2dpProxy { proxy ->
                 executor.execute {
@@ -106,7 +111,6 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     repeat(4) { attempt ->
                         if (!ok) {
                             if (attempt > 0) {
-                                log("STEAL: retry $attempt")
                                 try {
                                     Thread.sleep(3000)
                                 } catch (_: InterruptedException) {
@@ -114,45 +118,135 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                                     return@execute
                                 }
                             }
-                            val invoked = try {
-                                proxy.javaClass
-                                    .getMethod("connect", BluetoothDevice::class.java)
-                                    .invoke(proxy, device)
-                                true
+                            try {
+                                val disconnect = proxy.javaClass.getMethod(
+                                    "disconnect",
+                                    BluetoothDevice::class.java
+                                ).apply { isAccessible = true }
+                                disconnect.invoke(proxy, device)
                             } catch (e: Exception) {
-                                log("STEAL: connect failed: ${e.javaClass.simpleName}")
-                                false
+                                log("STEAL: step failed: disconnect ${e.javaClass.simpleName}")
                             }
-                            if (invoked) ok = awaitConnected(device.address, 8_000)
+                            try {
+                                val connect = proxy.javaClass.getMethod(
+                                    "connect",
+                                    BluetoothDevice::class.java
+                                ).apply { isAccessible = true }
+                                connect.invoke(proxy, device)
+                            } catch (e: Exception) {
+                                log("STEAL: step failed: connect ${e.javaClass.simpleName}")
+                            }
+                            if (attempt == 1 || attempt == 2) {
+                                try {
+                                    Thread.sleep(1000)
+                                } catch (_: InterruptedException) {
+                                    Thread.currentThread().interrupt()
+                                    return@execute
+                                }
+                                pokeHfp(device)
+                                log("STEAL: hfp poke")
+                            }
+                            ok = awaitConnected(device.address, 8_000)
                         }
                     }
                     if (ok) {
-                        log("STEAL: success, audio route taken")
-                        Shell.run("cmd media_session dispatch play")
-                        requestHfp(device)
+                        announceSuccess(device)
+                    } else if (Shell.checkPermission()) {
+                        val resetOutput = Shell.run("svc bluetooth disable; sleep 2; svc bluetooth enable")
+                        log("STEAL: reset output: $resetOutput")
+                        try {
+                            Thread.sleep(5000)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return@execute
+                        }
+                        getA2dpProxy { resetProxy ->
+                            executor.execute {
+                                var resetOk = false
+                                repeat(2) { attempt ->
+                                    if (attempt > 0) {
+                                        try {
+                                            Thread.sleep(3000)
+                                        } catch (_: InterruptedException) {
+                                            Thread.currentThread().interrupt()
+                                            return@execute
+                                        }
+                                    }
+                                    try {
+                                        resetProxy.javaClass.getMethod(
+                                            "disconnect",
+                                            BluetoothDevice::class.java
+                                        ).apply { isAccessible = true }.invoke(resetProxy, device)
+                                    } catch (e: Exception) {
+                                        log("STEAL: step failed: disconnect ${e.javaClass.simpleName}")
+                                    }
+                                    try {
+                                        resetProxy.javaClass.getMethod(
+                                            "connect",
+                                            BluetoothDevice::class.java
+                                        ).apply { isAccessible = true }.invoke(resetProxy, device)
+                                    } catch (e: Exception) {
+                                        log("STEAL: step failed: connect ${e.javaClass.simpleName}")
+                                    }
+                                    if (awaitConnected(device.address, 8_000)) resetOk = true
+                                }
+                                if (resetOk) {
+                                    announceSuccess(device)
+                                } else {
+                                    failSteal(device)
+                                }
+                            }
+                        }
                     } else {
-                        log("STEAL: gave up after 4 attempts")
-                        runShellFallback(device)
+                        failSteal(device)
                     }
                 }
             }
         }
     }
 
-    private fun requestHfp(device: BluetoothDevice) {
+    private fun announceSuccess(device: BluetoothDevice) {
+        log("STEAL: success")
+        val output = Shell.run("cmd media_session dispatch play")
+        if (output.isBlank() || output.contains("unavailable", ignoreCase = true)) {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.dispatchMediaKeyEvent(
+                KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY)
+            )
+            audioManager.dispatchMediaKeyEvent(
+                KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY)
+            )
+        }
+        requestHfp(device)
+    }
+
+    private fun failSteal(device: BluetoothDevice) {
+        log("STEAL: gave up")
+        handler.post {
+            Toast.makeText(context, "Could not steal ${device.address}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun pokeHfp(device: BluetoothDevice) {
         adapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
             override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
                 try {
-                    proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device)
-                    log("HFP: connect requested")
+                    proxy.javaClass.getMethod(
+                        "connect",
+                        BluetoothDevice::class.java
+                    ).apply { isAccessible = true }.invoke(proxy, device)
                 } catch (e: Exception) {
-                    log("HFP: connect failed: ${e.javaClass.simpleName}")
+                    log("STEAL: step failed: hfp connect ${e.javaClass.simpleName}")
                 }
             }
 
             override fun onServiceDisconnected(profile: Int) {
             }
         }, BluetoothProfile.HEADSET)
+    }
+
+    private fun requestHfp(device: BluetoothDevice) {
+        pokeHfp(device)
     }
 
     private fun awaitConnected(mac: String, timeoutMs: Long): Boolean {
@@ -247,27 +341,35 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     }
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
                         val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
-                        if (variant == BluetoothDevice.PAIRING_VARIANT_PIN ||
-                            variant == pairingVariantPin16Digits()
-                        ) {
-                            try {
-                                changed.setPin(byteArrayOf(0x30, 0x30, 0x30, 0x30))
-                                log("Pairing: sent PIN 0000")
-                            } catch (e: Exception) {
-                                log("Pairing: setPin failed: ${e.javaClass.simpleName}")
+                        when (variant) {
+                            BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION -> {
+                                try {
+                                    changed.setPairingConfirmation(true)
+                                    log("Pairing: passkey confirm")
+                                } catch (e: Exception) {
+                                    log("Pairing: passkey confirmation failed: ${e.javaClass.simpleName}")
+                                }
                             }
-                        }
-                        try {
-                            changed.setPairingConfirmation(true)
-                            log("Pairing: auto-confirmed")
-                        } catch (e: Exception) {
-                            log("Pairing: confirm failed: ${e.javaClass.simpleName}")
-                        }
-                        try {
-                            changed.javaClass
-                                .getMethod("cancelPairingUserInput")
-                                .invoke(changed)
-                        } catch (_: Exception) {
+                            BluetoothDevice.PAIRING_VARIANT_PASSKEY_ENTRY -> {
+                                val passkey = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, 0)
+                                try {
+                                    changed.setPasskey(passkey, true)
+                                    log("Pairing: sent passkey")
+                                } catch (e: Exception) {
+                                    log("Pairing: passkey entry failed: ${e.javaClass.simpleName}")
+                                }
+                                cancelPairing(changed)
+                            }
+                            BluetoothDevice.PAIRING_VARIANT_PIN,
+                            pairingVariantPin16Digits() -> {
+                                try {
+                                    changed.setPin(byteArrayOf(0x30, 0x30, 0x30, 0x30))
+                                    log("Pairing: sent PIN")
+                                } catch (e: Exception) {
+                                    log("Pairing: setPin failed: ${e.javaClass.simpleName}")
+                                }
+                                cancelPairing(changed)
+                            }
                         }
                     }
                 }
@@ -277,8 +379,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
+            setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY)
         }
-        context.registerReceiver(receiver, filter)
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
         val tries = intArrayOf(0)
         val retry = object : Runnable {
             override fun run() {
@@ -293,13 +400,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     log("Pairing: gave up after 3 tries; put the speaker in pairing mode")
                     clearBond(receiver)
                     runShellFallback(device)
+                    onBonded()
                     return
-                }
-                if (device.bondState == BluetoothDevice.BOND_NONE) {
-                    try {
-                        if (removeBond(device)) log("Pairing: cleared stale bond")
-                    } catch (_: Exception) {
-                    }
                 }
                 log("Pairing: createBond attempt ${tries[0]}")
                 try {
@@ -307,7 +409,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 } catch (e: Exception) {
                     log("Pairing: createBond threw ${e.javaClass.simpleName}")
                 }
-                handler.postDelayed(this, 12_000)
+                handler.postDelayed(this, 8_000)
             }
         }
         handler.post(retry)
@@ -324,15 +426,22 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
     }
 
-    private fun removeBond(device: BluetoothDevice): Boolean =
-        device.javaClass.getMethod("removeBond").invoke(device) as Boolean
-
     private fun pairingVariantPin16Digits(): Int =
         try {
             BluetoothDevice::class.java.getField("PAIRING_VARIANT_PIN_16_DIGITS").getInt(null)
         } catch (_: Exception) {
             7
         }
+
+    private fun cancelPairing(device: BluetoothDevice) {
+        try {
+            device.javaClass
+                .getMethod("cancelPairingUserInput")
+                .apply { isAccessible = true }
+                .invoke(device)
+        } catch (_: Exception) {
+        }
+    }
 
     private fun getA2dpProxy(onReady: (BluetoothProfile) -> Unit) {
         log("A2DP: getting profile proxy")
@@ -389,24 +498,17 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         val mac = device.address
         val shizukuAvailable = Shell.checkPermission()
         if (shizukuAvailable) {
-            log("Shizuku: trying cmd bluetooth_manager connect $mac")
-            val output = Shell.run("cmd bluetooth_manager connect $mac")
-            log("Shizuku: $output")
-            val failureMarkers = listOf("unknown command", "permission unavailable", "exception", "error")
-            if (failureMarkers.none { output.contains(it, ignoreCase = true) }) return
-            log("Shizuku: command unavailable; using Bluetooth reset fallback")
+            log("Shell: svc bluetooth disable; sleep 2; svc bluetooth enable")
+            val output = Shell.run("svc bluetooth disable; sleep 2; svc bluetooth enable")
+            log("Shizuku: reset output: $output")
+            try {
+                Thread.sleep(4000)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
         } else {
-            log("Shizuku: absent; using Bluetooth reset fallback")
-        }
-        log("Shell: svc bluetooth disable; svc bluetooth enable")
-        if (shizukuAvailable) {
-            Shell.run("svc bluetooth disable; sleep 1; svc bluetooth enable")
-        }
-        try {
-            Thread.sleep(4000)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            return
+            log("Shizuku: absent")
         }
         getA2dpProxy { proxy ->
             executor.execute {
