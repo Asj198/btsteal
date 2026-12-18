@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="surface">#181A1F</color>
+    <color name="on_surface">#F4F6FA</color>
+    <color name="log_background">#101216</color>
+    <color name="log_text">#B9F6CA</color>
+    <color name="rssi_off">#3A3D45</color>
+    <color name="rssi_on">#64D8A3</color>
+</resources>

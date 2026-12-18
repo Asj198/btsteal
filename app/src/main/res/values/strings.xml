@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BtSteal</string>
+    <string name="scan_start">Start scan</string>
+    <string name="scan_stop">Stop scan</string>
+    <string name="shizuku_off">Shizuku: off</string>
+    <string name="reset_bt">RESET BT</string>
+    <string name="manual_mac_hint">Manual MAC address</string>
+    <string name="connect">Connect</string>
+    <string name="a2dp">A2DP</string>
+    <string name="hfp">HFP</string>
+    <string name="ble">BLE</string>
+    <string name="empty_scanning">Scanning… move closer to the target.</string>
+</resources>
