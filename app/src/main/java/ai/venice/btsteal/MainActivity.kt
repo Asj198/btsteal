@@ -174,13 +174,13 @@ class MainActivity : AppCompatActivity() {
     private fun registerReceivers() {
         val serviceFilter = IntentFilter(ScanService.ACTION_DEVICE)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(serviceReceiver, serviceFilter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(serviceReceiver, serviceFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(serviceReceiver, serviceFilter)
         }
         val stoppedFilter = IntentFilter(ScanService.ACTION_SCAN_STOPPED)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(scanStoppedReceiver, stoppedFilter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(scanStoppedReceiver, stoppedFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(scanStoppedReceiver, stoppedFilter)
         }
@@ -189,7 +189,7 @@ class MainActivity : AppCompatActivity() {
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(connectionReceiver, connectionFilter, RECEIVER_NOT_EXPORTED)
+            registerReceiver(connectionReceiver, connectionFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(connectionReceiver, connectionFilter)
         }
