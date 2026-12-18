@@ -3,6 +3,7 @@ name: Build debug APK
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -13,6 +14,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
       - name: Upload APK
@@ -20,3 +22,4 @@ jobs:
         with:
           name: btsteal-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

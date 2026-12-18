@@ -128,7 +128,7 @@ class ScanService : LifecycleService() {
         if (classicRunning) {
             try {
                 unregisterReceiver(classicReceiver)
-                (getSystemSystemBluetoothManager()).cancelDiscovery()
+                getSystemBluetoothManager().cancelDiscovery()
             } catch (_: SecurityException) {
                 // Bluetooth permission was revoked while scanning.
             } catch (_: IllegalArgumentException) {
@@ -138,7 +138,7 @@ class ScanService : LifecycleService() {
         }
     }
 
-    private fun getSystemSystemBluetoothManager(): BluetoothAdapter =
+    private fun getSystemBluetoothManager(): BluetoothAdapter =
         (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
     private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int) {

@@ -64,6 +64,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
         gatt?.close()
+        gatt = null
         gatt = device.connectGatt(context, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {

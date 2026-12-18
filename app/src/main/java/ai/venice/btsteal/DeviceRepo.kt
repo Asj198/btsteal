@@ -15,6 +15,7 @@ class DeviceRepo(context: Context) {
             .put("mac", entry.mac)
             .put("lastSeen", entry.lastSeen)
             .put("bonded", entry.bonded)
+            .put("transport", entry.transport)
         prefs.edit().putString(entry.mac, json.toString()).apply()
     }
 
@@ -27,7 +28,7 @@ class DeviceRepo(context: Context) {
                     mac = mac,
                     name = json.optString("name", mac),
                     rssi = -127,
-                    transport = "cache",
+                    transport = json.optString("transport", "cache"),
                     bonded = json.optBoolean("bonded", false),
                     currentlyVisible = false,
                     lastSeen = json.optLong("lastSeen", 0L)
