@@ -229,7 +229,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
         log("Pairing: starting with ${device.address}")
-        val receiver = object : BroadcastReceiver() {
+        lateinit var receiver: BroadcastReceiver
+        receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {
                 val changed = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                 if (changed.address != device.address) return
@@ -247,7 +248,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
                         val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
                         if (variant == BluetoothDevice.PAIRING_VARIANT_PIN ||
-                            variant == BluetoothDevice.PAIRING_VARIANT_PIN_16_DIGITS
+                            variant == pairingVariantPin16Digits()
                         ) {
                             try {
                                 changed.setPin(byteArrayOf(0x30, 0x30, 0x30, 0x30))
@@ -263,7 +264,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             log("Pairing: confirm failed: ${e.javaClass.simpleName}")
                         }
                         try {
-                            changed.cancelPairingUserInput()
+                            changed.javaClass
+                                .getMethod("cancelPairingUserInput")
+                                .invoke(changed)
                         } catch (_: Exception) {
                         }
                     }
@@ -323,6 +326,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
     private fun removeBond(device: BluetoothDevice): Boolean =
         device.javaClass.getMethod("removeBond").invoke(device) as Boolean
+
+    private fun pairingVariantPin16Digits(): Int =
+        try {
+            BluetoothDevice::class.java.getField("PAIRING_VARIANT_PIN_16_DIGITS").getInt(null)
+        } catch (_: Exception) {
+            7
+        }
 
     private fun getA2dpProxy(onReady: (BluetoothProfile) -> Unit) {
         log("A2DP: getting profile proxy")
