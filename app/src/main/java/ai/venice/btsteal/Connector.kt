@@ -39,6 +39,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var takeGattRetrying = false
     private var takeLinkTimeout: Runnable? = null
     private var bondingTimeout: Runnable? = null
+    private var bondingPoll: Runnable? = null
+    private var bondingRetryAt8: Runnable? = null
+    private var bondingRetryAt16: Runnable? = null
     private var takeVisibleMacs: Set<String> = emptySet()
     private val repo by lazy { DeviceRepo(context) }
     private val connectedMacs = ConcurrentHashMap<String, Long>()
@@ -143,14 +146,11 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             if (target.type != BluetoothDevice.DEVICE_TYPE_LE) {
                 log("TAKE: classic path")
                 takeName = target.name ?: "Unknown speaker"
-                registerBondReceiver(target)
-                try {
-                    if (!target.createBond()) log("TAKE: bond request returned false")
-                    scheduleBondTimeout(target)
-                } catch (e: Exception) {
-                    log("TAKE: bond request failed ${e.javaClass.simpleName}")
+                if (!registerBondReceiver(target)) {
                     finishTakeFailure(target)
+                    return
                 }
+                startClassicBond(target)
                 return
             }
 
@@ -274,7 +274,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
     }
 
-    private fun registerBondReceiver(device: BluetoothDevice) {
+    private fun registerBondReceiver(device: BluetoothDevice): Boolean {
         clearBondReceiver()
         lateinit var receiver: BroadcastReceiver
         receiver = object : BroadcastReceiver() {
@@ -287,6 +287,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             BluetoothDevice.EXTRA_BOND_STATE,
                             BluetoothDevice.ERROR
                         )
+                        log("TAKE: bondState=$state")
                         if (state == BluetoothDevice.BOND_BONDED) {
                             log("TAKE: bonded")
                             clearBondReceiver()
@@ -299,21 +300,29 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             BluetoothDevice.ERROR
                         )
                         val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
-                        log("TAKE: variant=$variant key=$key")
+                        log("TAKE: pairing variant=$variant")
                         respondToPairingRequest(changed, variant, key, "TAKE")
                     }
                 }
             }
         }
-        bondingReceiver = receiver
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
         }
         try {
-            context.registerReceiver(receiver, filter)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                context.registerReceiver(receiver, filter)
+            }
+            bondingReceiver = receiver
+            log("TAKE: bond receiver ok")
+            return true
         } catch (e: Exception) {
-            log("TAKE: pairing receiver failed ${e.javaClass.simpleName}")
+            bondingReceiver = null
+            log("TAKE: bond receiver failed ${e.message ?: e.javaClass.simpleName}")
+            return false
         }
     }
 
@@ -324,21 +333,20 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
         log("TAKE: bond requested over LE link")
-        try {
-            if (!device.createBond()) log("TAKE: bond request returned false")
-            scheduleBondTimeout(device)
-        } catch (e: Exception) {
-            log("TAKE: bond request failed ${e.javaClass.simpleName}")
-            finishTakeFailure(device)
-        }
+        performCreateBondAttempt(device, retryAfterSdp = false)
+        scheduleBondTimeout(device)
     }
 
     private fun scheduleBondTimeout(device: BluetoothDevice) {
+        scheduleBondTimeout(device, 30_000)
+    }
+
+    private fun scheduleBondTimeout(device: BluetoothDevice, delayMillis: Long) {
         bondingTimeout?.let { handler.removeCallbacks(it) }
         bondingTimeout = Runnable {
             try {
                 if (bondingReceiver != null && device.bondState != BluetoothDevice.BOND_BONDED) {
-                    log("TAKE: bonding timed out after 30 s")
+                    log("TAKE: bonding timed out")
                     clearBondReceiver()
                     finishTakeFailure(device)
                 }
@@ -346,12 +354,88 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 log("TAKE: crash ${e.message}")
             }
         }
-        handler.postDelayed(bondingTimeout!!, 30_000)
+        handler.postDelayed(bondingTimeout!!, delayMillis)
+    }
+
+    private fun startClassicBond(device: BluetoothDevice) {
+        performCreateBondAttempt(device, retryAfterSdp = true)
+        scheduleBondTimeout(device)
+
+        bondingPoll = object : Runnable {
+            override fun run() {
+                if (bondingReceiver == null) return
+                if (device.bondState == BluetoothDevice.BOND_BONDED) return
+                log("TAKE: bondState=${device.bondState}")
+                handler.postDelayed(this, 5_000)
+            }
+        }
+        handler.postDelayed(bondingPoll!!, 5_000)
+
+        bondingRetryAt8 = Runnable {
+            if (bondingReceiver != null && device.bondState == BluetoothDevice.BOND_NONE) {
+                performCreateBondAttempt(device, retryAfterSdp = false)
+            }
+        }
+        handler.postDelayed(bondingRetryAt8!!, 8_000)
+
+        bondingRetryAt16 = Runnable {
+            if (bondingReceiver != null && device.bondState == BluetoothDevice.BOND_NONE) {
+                performCreateBondAttempt(device, retryAfterSdp = false)
+            }
+            scheduleBondTimeout(device, 20_000)
+        }
+        handler.postDelayed(bondingRetryAt16!!, 16_000)
+    }
+
+    private fun performCreateBondAttempt(
+        device: BluetoothDevice,
+        retryAfterSdp: Boolean
+    ) {
+        try {
+            adapter?.cancelDiscovery()
+            Thread.sleep(400)
+            val returned = device.createBond()
+            log("TAKE: createBond returned $returned")
+            log("TAKE: bondState=${device.bondState}")
+
+            if (retryAfterSdp && !returned) {
+                device.fetchUuidsWithSdp()
+                executor.execute {
+                    try {
+                        Thread.sleep(1_500)
+                        log("TAKE: createBond retry after sdp")
+                        handler.post {
+                            try {
+                                adapter?.cancelDiscovery()
+                                Thread.sleep(400)
+                                val retried = device.createBond()
+                                log("TAKE: createBond returned $retried")
+                                log("TAKE: bondState=${device.bondState}")
+                            } catch (e: Exception) {
+                                log("TAKE: bond request failed ${e.javaClass.simpleName}")
+                            }
+                        }
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        log("TAKE: bond request failed ${e.javaClass.simpleName}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            log("TAKE: bond request failed ${e.javaClass.simpleName}")
+            finishTakeFailure(device)
+        }
     }
 
     private fun clearBondReceiver() {
         bondingTimeout?.let { handler.removeCallbacks(it) }
         bondingTimeout = null
+        bondingPoll?.let { handler.removeCallbacks(it) }
+        bondingPoll = null
+        bondingRetryAt8?.let { handler.removeCallbacks(it) }
+        bondingRetryAt8 = null
+        bondingRetryAt16?.let { handler.removeCallbacks(it) }
+        bondingRetryAt16 = null
         bondingReceiver?.let { receiver ->
             try {
                 context.unregisterReceiver(receiver)
@@ -723,7 +807,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
                         val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
                         val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
-                        log("Pairing: variant=$variant key=$key")
+                        log("Pairing: pairing variant=$variant")
                         respondToPairingRequest(changed, variant, key, "Pairing")
                     }
                 }
@@ -734,7 +818,17 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
         }
-        context.registerReceiver(receiver, filter)
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                context.registerReceiver(receiver, filter)
+            }
+            log("Pairing: bond receiver ok")
+        } catch (e: Exception) {
+            log("Pairing: bond receiver failed ${e.message ?: e.javaClass.simpleName}")
+            return
+        }
         val tries = intArrayOf(0)
         val retry = object : Runnable {
             override fun run() {
