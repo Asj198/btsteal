@@ -220,16 +220,24 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             log("TAKE: PIN response failed ${e.javaClass.simpleName}")
                         }
                         try {
-                            if (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION ||
-                                variant == BluetoothDevice.PAIRING_VARIANT_CONSENT ||
-                                variant == BluetoothDevice.PAIRING_VARIANT_DISPLAY_PASSKEY
+                            if (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION
                             ) {
                                 changed.setPairingConfirmation(true)
                                 log("TAKE: pairing confirmation accepted")
                             }
                             if (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY) {
-                                changed.setPasskey(0)
+                                setPairingPasskey(changed, 0)
                                 log("TAKE: sent passkey 000000")
+                            }
+                            if (variant == pairingVariantDisplayPasskey() ||
+                                variant == pairingVariantDisplayPin()
+                            ) {
+                                setPairingPasskey(changed, 0)
+                                log("TAKE: sent displayed passkey/pin")
+                            }
+                            if (variant == pairingVariantConsent()) {
+                                changed.setPairingConfirmation(true)
+                                log("TAKE: consent pairing accepted")
                             }
                         } catch (e: Exception) {
                             log("TAKE: pairing confirmation failed ${e.javaClass.simpleName}")
@@ -711,6 +719,37 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         } catch (_: Exception) {
             7
         }
+
+    private fun pairingVariantConsent(): Int =
+        try {
+            BluetoothDevice::class.java.getField("PAIRING_VARIANT_CONSENT").getInt(null)
+        } catch (_: Exception) {
+            3
+        }
+
+    private fun pairingVariantDisplayPasskey(): Int =
+        try {
+            BluetoothDevice::class.java.getField("PAIRING_VARIANT_DISPLAY_PASSKEY").getInt(null)
+        } catch (_: Exception) {
+            4
+        }
+
+    private fun pairingVariantDisplayPin(): Int =
+        try {
+            BluetoothDevice::class.java.getField("PAIRING_VARIANT_DISPLAY_PIN").getInt(null)
+        } catch (_: Exception) {
+            5
+        }
+
+    private fun setPairingPasskey(device: BluetoothDevice, passkey: Int) {
+        try {
+            val method = device.javaClass.getMethod("setPasskey", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+            method.isAccessible = true
+            method.invoke(device, passkey, false)
+        } catch (e: Exception) {
+            log("TAKE: setPasskey reflection failed ${e.javaClass.simpleName}")
+        }
+    }
 
     private fun getA2dpProxy(onReady: (BluetoothProfile) -> Unit) {
         log("A2DP: getting profile proxy")
