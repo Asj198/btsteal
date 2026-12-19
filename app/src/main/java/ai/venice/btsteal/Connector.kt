@@ -154,6 +154,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 scheduleBondTimeout(target)
             } catch (e: Exception) {
                 log("TAKE: bond request failed ${e.javaClass.simpleName}")
+                finishTakeFailure(target)
             }
             return
         }
@@ -291,39 +292,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             BluetoothDevice.EXTRA_PAIRING_VARIANT,
                             BluetoothDevice.ERROR
                         )
-                        try {
-                            if (variant == BluetoothDevice.PAIRING_VARIANT_PIN ||
-                                variant == pairingVariantPin16Digits()
-                            ) {
-                                changed.setPin(byteArrayOf(0x30, 0x30, 0x30, 0x30))
-                                log("TAKE: sent PIN 0000")
-                            }
-                        } catch (e: Exception) {
-                            log("TAKE: PIN response failed ${e.javaClass.simpleName}")
-                        }
-                        try {
-                            if (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION
-                            ) {
-                                changed.setPairingConfirmation(true)
-                                log("TAKE: pairing confirmation accepted")
-                            }
-                            if (variant == pairingVariantPasskey()) {
-                                setPairingPasskey(changed, 0)
-                                log("TAKE: sent passkey 000000")
-                            }
-                            if (variant == pairingVariantDisplayPasskey() ||
-                                variant == pairingVariantDisplayPin()
-                            ) {
-                                setPairingPasskey(changed, 0)
-                                log("TAKE: sent displayed passkey/pin")
-                            }
-                            if (variant == pairingVariantConsent()) {
-                                changed.setPairingConfirmation(true)
-                                log("TAKE: consent pairing accepted")
-                            }
-                        } catch (e: Exception) {
-                            log("TAKE: pairing confirmation failed ${e.javaClass.simpleName}")
-                        }
+                        val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
+                        log("TAKE: variant=$variant key=$key")
+                        respondToPairingRequest(changed, variant, key, "TAKE")
                     }
                 }
             }
@@ -352,6 +323,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             scheduleBondTimeout(device)
         } catch (e: Exception) {
             log("TAKE: bond request failed ${e.javaClass.simpleName}")
+            finishTakeFailure(device)
         }
     }
 
@@ -360,7 +332,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         bondingTimeout = Runnable {
             try {
                 if (bondingReceiver != null && device.bondState != BluetoothDevice.BOND_BONDED) {
-                    log("TAKE: bonding timed out after 20 s")
+                    log("TAKE: bonding timed out after 30 s")
                     clearBondReceiver()
                     finishTakeFailure(device)
                 }
@@ -368,7 +340,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 log("TAKE: crash ${e.message}")
             }
         }
-        handler.postDelayed(bondingTimeout!!, 20_000)
+        handler.postDelayed(bondingTimeout!!, 30_000)
     }
 
     private fun clearBondReceiver() {
@@ -470,7 +442,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
             audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
         }
-        requestHfp(device) { takeBusy = false }
+        try {
+            requestHfp(device) {
+                takeBusy = false
+            }
+        } finally {
+            takeBusy = false
+        }
     }
 
     private fun failLeLink(device: BluetoothDevice) {
@@ -515,7 +493,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         executor.execute {
             if (!Shell.checkPermission()) {
                 log("TAKE: cache sweep exhausted")
-                handler.post { finishTakeFailure(device) }
+                finishTakeCacheExhausted(device)
                 return@execute
             }
             val cached = parseCacheAddressList(Shell.run("dumpsys bluetooth_manager"))
@@ -526,7 +504,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 .take(12)
             if (cached.isEmpty()) {
                 log("TAKE: cache sweep exhausted")
-                handler.post { finishTakeFailure(device) }
+                finishTakeCacheExhausted(device)
                 return@execute
             }
             getA2dpProxy { proxy ->
@@ -551,7 +529,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                         }
                     }
                     log("TAKE: cache sweep exhausted")
-                    handler.post { finishTakeFailure(device) }
+                    finishTakeCacheExhausted(device)
                 }
             }
         }
@@ -569,6 +547,14 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             } finally {
                 takeBusy = false
             }
+        }
+    }
+
+    private fun finishTakeCacheExhausted(device: BluetoothDevice) {
+        try {
+            finishTakeFailure(device)
+        } finally {
+            takeBusy = false
         }
     }
 
@@ -730,28 +716,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     }
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
                         val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
-                        if (variant == BluetoothDevice.PAIRING_VARIANT_PIN ||
-                            variant == pairingVariantPin16Digits()
-                        ) {
-                            try {
-                                changed.setPin(byteArrayOf(0x30, 0x30, 0x30, 0x30))
-                                log("Pairing: sent PIN 0000")
-                            } catch (e: Exception) {
-                                log("Pairing: setPin failed: ${e.javaClass.simpleName}")
-                            }
-                        }
-                        try {
-                            changed.setPairingConfirmation(true)
-                            log("Pairing: auto-confirmed")
-                        } catch (e: Exception) {
-                            log("Pairing: confirm failed: ${e.javaClass.simpleName}")
-                        }
-                        try {
-                            changed.javaClass
-                                .getMethod("cancelPairingUserInput")
-                                .invoke(changed)
-                        } catch (_: Exception) {
-                        }
+                        val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
+                        log("Pairing: variant=$variant key=$key")
+                        respondToPairingRequest(changed, variant, key, "Pairing")
                     }
                 }
             }
@@ -948,6 +915,53 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             method.invoke(device, passkey, false)
         } catch (e: Exception) {
             log("TAKE: setPasskey reflection failed ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun respondToPairingRequest(
+        device: BluetoothDevice,
+        variant: Int,
+        key: Int,
+        prefix: String
+    ) {
+        try {
+            when (variant) {
+                BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION -> {
+                    device.setPairingConfirmation(true)
+                    log("$prefix: pairing confirmation accepted")
+                }
+                pairingVariantDisplayPasskey(), pairingVariantDisplayPin() -> {
+                    if (key >= 0) setPairingPasskey(device, key)
+                    device.setPairingConfirmation(true)
+                    log("$prefix: sent displayed passkey/pin key=$key")
+                }
+                pairingVariantPasskey() -> {
+                    val passkey = if (key >= 0) key else 0
+                    setPairingPasskey(device, passkey)
+                    log("$prefix: sent passkey $passkey")
+                }
+                BluetoothDevice.PAIRING_VARIANT_PIN,
+                pairingVariantPin16Digits() -> {
+                    device.setPin(byteArrayOf(0x30, 0x30, 0x30, 0x30))
+                    log("$prefix: sent PIN 0000")
+                }
+                pairingVariantConsent() -> {
+                    device.setPairingConfirmation(true)
+                    log("$prefix: consent pairing accepted")
+                }
+                else -> {
+                    log("$prefix: unsupported pairing variant $variant")
+                }
+            }
+        } catch (e: Exception) {
+            log("$prefix: pairing response failed ${e.javaClass.simpleName}")
+        } finally {
+            try {
+                device.javaClass
+                    .getMethod("cancelPairingUserInput")
+                    .invoke(device)
+            } catch (_: Exception) {
+            }
         }
     }
 
