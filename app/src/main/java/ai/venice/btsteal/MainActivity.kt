@@ -54,7 +54,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var scanRunning = false
     private var debouncePending = false
-    private var showAllDevices = false
+    private var showAllDevices = true
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == 4242) updateShizukuStatus(grantResult == PackageManager.PERMISSION_GRANTED)
@@ -260,6 +260,13 @@ class MainActivity : AppCompatActivity() {
         repo.all().forEach { merged[it.mac.uppercase()] = it }
         visible.forEach { (mac, entry) ->
             merged[mac] = entry
+        }
+        merged.values.forEach { entry ->
+            if (entry.transport.equals("BLE", ignoreCase = true) ||
+                entry.transport.equals("LE", ignoreCase = true)
+            ) {
+                entry.transport = "LE-ONLY"
+            }
         }
         val sorted = merged.values
             .filter { showAllDevices || it.bonded || it.currentlyVisible }

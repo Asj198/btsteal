@@ -34,6 +34,11 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var stateReceiver: BroadcastReceiver? = null
     @Volatile private var takeBusy = false
     private var takeName = "Unknown speaker"
+    private var takeLinkConnected = false
+    private var takeLinkFailed = false
+    private var takeGattRetrying = false
+    private var takeLinkTimeout: Runnable? = null
+    private var bondingTimeout: Runnable? = null
     private val repo by lazy { DeviceRepo(context) }
     private val connectedMacs = ConcurrentHashMap<String, Long>()
 
@@ -106,6 +111,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     fun take(device: BluetoothDevice) {
+        log("TAKE: type=${device.type}")
         if (takeBusy) {
             log("TAKE: busy, ignored")
             return
@@ -115,6 +121,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         adapter?.cancelDiscovery()
         ScanService.stop(context)
         closeGatt()
+        takeLinkConnected = false
+        takeLinkFailed = false
+        takeGattRetrying = false
 
         if (device.bondState == BluetoothDevice.BOND_BONDED) {
             log("TAKE: already bonded")
@@ -122,19 +131,42 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
 
-        log("TAKE: connecting GATT over LE")
+        if (device.type == BluetoothDevice.DEVICE_TYPE_DUAL) {
+            log("TAKE: dual-mode, classic path")
+            try {
+                if (!device.createBond()) log("TAKE: bond request returned false")
+            } catch (e: Exception) {
+                log("TAKE: bond request failed ${e.javaClass.simpleName}")
+            }
+            takeViaA2dp(device, device.name ?: "Unknown speaker")
+            return
+        }
+
+        startTakeGatt(device, false)
+    }
+
+    private fun startTakeGatt(device: BluetoothDevice, retrying: Boolean) {
+        takeGattRetrying = retrying
+        takeLinkConnected = false
+        takeLinkFailed = false
         registerBondReceiver(device)
+        log("TAKE: connecting GATT over LE")
         try {
             gatt = device.connectGatt(
                 context,
                 false,
                 object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                        log("TAKE: gatt state=$newState status=$status")
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
+                            takeLinkConnected = true
+                            takeLinkTimeout?.let { handler.removeCallbacks(it) }
+                            takeLinkTimeout = null
                             log("TAKE: GATT connected")
                             gatt.discoverServices()
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             log("TAKE: GATT disconnected status=$status")
+                            if (!takeLinkConnected) failLeLink(device)
                         }
                     }
 
@@ -178,10 +210,17 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 BluetoothDevice.TRANSPORT_LE
             )
             log("TAKE: connectGatt requested")
+            takeLinkTimeout?.let { handler.removeCallbacks(it) }
+            takeLinkTimeout = Runnable {
+                if (!takeLinkConnected && !takeLinkFailed) {
+                    failLeLink(device)
+                }
+            }
+            handler.postDelayed(takeLinkTimeout!!, 10_000)
         } catch (e: Exception) {
             clearBondReceiver()
             log("TAKE: GATT connect failed ${e.javaClass.simpleName}")
-            finishTakeFailure(device)
+            failLeLink(device)
         }
     }
 
@@ -256,18 +295,6 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         } catch (e: Exception) {
             log("TAKE: pairing receiver failed ${e.javaClass.simpleName}")
         }
-        handler.postDelayed({
-            if (bondingReceiver === receiver) {
-                if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                    clearBondReceiver()
-                    takeViaA2dp(device, takeName)
-                } else {
-                    log("TAKE: bonding timed out after 25 s")
-                    clearBondReceiver()
-                    finishTakeFailure(device)
-                }
-            }
-        }, 25_000)
     }
 
     private fun requestLeBond(device: BluetoothDevice) {
@@ -279,12 +306,27 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         log("TAKE: bond requested over LE link")
         try {
             if (!device.createBond()) log("TAKE: bond request returned false")
+            scheduleBondTimeout(device)
         } catch (e: Exception) {
             log("TAKE: bond request failed ${e.javaClass.simpleName}")
         }
     }
 
+    private fun scheduleBondTimeout(device: BluetoothDevice) {
+        bondingTimeout?.let { handler.removeCallbacks(it) }
+        bondingTimeout = Runnable {
+            if (bondingReceiver != null && device.bondState != BluetoothDevice.BOND_BONDED) {
+                log("TAKE: bonding timed out after 10 s")
+                clearBondReceiver()
+                finishTakeFailure(device)
+            }
+        }
+        handler.postDelayed(bondingTimeout!!, 10_000)
+    }
+
     private fun clearBondReceiver() {
+        bondingTimeout?.let { handler.removeCallbacks(it) }
+        bondingTimeout = null
         bondingReceiver?.let { receiver ->
             try {
                 context.unregisterReceiver(receiver)
@@ -383,6 +425,44 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
         requestHfp(device)
         takeBusy = false
+    }
+
+    private fun failLeLink(device: BluetoothDevice) {
+        if (takeLinkFailed) return
+        takeLinkFailed = true
+        takeLinkTimeout?.let { handler.removeCallbacks(it) }
+        takeLinkTimeout = null
+        closeGatt()
+        clearBondReceiver()
+        log("TAKE: LE link failed")
+        if (takeGattRetrying) {
+            finishTakeFailure(device)
+        } else {
+            resetRadioAndRetryGatt(device)
+        }
+    }
+
+    private fun resetRadioAndRetryGatt(device: BluetoothDevice) {
+        log("TAKE: radio reset after LE link failure")
+        executor.execute {
+            val shizukuAvailable = Shell.checkPermission()
+            if (shizukuAvailable) {
+                Shell.run("svc bluetooth disable; sleep 1; svc bluetooth enable")
+                try {
+                    Thread.sleep(4000)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    handler.post { finishTakeFailure(device) }
+                    return@execute
+                }
+            } else {
+                log("TAKE: radio reset unavailable without Shizuku")
+            }
+            handler.post {
+                log("TAKE: retrying GATT connect once")
+                startTakeGatt(device, true)
+            }
+        }
     }
 
     private fun finishTakeFailure(device: BluetoothDevice) {

@@ -57,7 +57,7 @@ class ScanService : LifecycleService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var scannerRunning = false
-    private var showAllDevices = false
+    private var showAllDevices = true
     private val repo by lazy { DeviceRepo(this) }
 
     private val leCallback = object : ScanCallback() {
@@ -70,7 +70,9 @@ class ScanService : LifecycleService() {
             val advertisesSpeaker = uuids.any { uuid ->
                 uuid.startsWith("0000110b") || uuid.startsWith("00001108")
             }
-            if (!showAllDevices && !advertisesSpeaker && device.bondState != BluetoothDevice.BOND_BONDED) return
+            if (!showAllDevices && uuids.isNotEmpty() && !advertisesSpeaker &&
+                device.bondState != BluetoothDevice.BOND_BONDED
+            ) return
             val transport = when (device.type) {
                 BluetoothDevice.DEVICE_TYPE_LE -> "LE-only"
                 BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
@@ -95,7 +97,7 @@ class ScanService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_UPDATE_FILTER) {
-            showAllDevices = intent.getBooleanExtra(EXTRA_SHOW_ALL, false)
+            showAllDevices = intent.getBooleanExtra(EXTRA_SHOW_ALL, true)
             return START_STICKY
         }
         if (intent?.action == ACTION_STOP_SCAN) {
@@ -105,7 +107,7 @@ class ScanService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        showAllDevices = intent?.getBooleanExtra(EXTRA_SHOW_ALL, false) ?: showAllDevices
+        showAllDevices = intent?.getBooleanExtra(EXTRA_SHOW_ALL, true) ?: showAllDevices
         startForeground(1001, notification())
         startScanning()
         return START_STICKY
