@@ -147,12 +147,14 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
         if (target.type == BluetoothDevice.DEVICE_TYPE_DUAL) {
             log("TAKE: dual-mode, classic path")
+            takeName = target.name ?: "Unknown speaker"
+            registerBondReceiver(target)
             try {
                 if (!target.createBond()) log("TAKE: bond request returned false")
+                scheduleBondTimeout(target)
             } catch (e: Exception) {
                 log("TAKE: bond request failed ${e.javaClass.simpleName}")
             }
-            takeViaA2dp(target, target.name ?: "Unknown speaker")
             return
         }
 
@@ -249,8 +251,12 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             log("TAKE: connectGatt requested")
             takeLinkTimeout?.let { handler.removeCallbacks(it) }
             takeLinkTimeout = Runnable {
-                if (!takeLinkConnected && !takeLinkFailed) {
-                    failLeLink(device)
+                try {
+                    if (!takeLinkConnected && !takeLinkFailed) {
+                        failLeLink(device)
+                    }
+                } catch (e: Throwable) {
+                    log("TAKE: crash ${e.message}")
                 }
             }
             handler.postDelayed(takeLinkTimeout!!, 10_000)
@@ -352,13 +358,17 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private fun scheduleBondTimeout(device: BluetoothDevice) {
         bondingTimeout?.let { handler.removeCallbacks(it) }
         bondingTimeout = Runnable {
-            if (bondingReceiver != null && device.bondState != BluetoothDevice.BOND_BONDED) {
-                log("TAKE: bonding timed out after 10 s")
-                clearBondReceiver()
-                finishTakeFailure(device)
+            try {
+                if (bondingReceiver != null && device.bondState != BluetoothDevice.BOND_BONDED) {
+                    log("TAKE: bonding timed out after 20 s")
+                    clearBondReceiver()
+                    finishTakeFailure(device)
+                }
+            } catch (e: Throwable) {
+                log("TAKE: crash ${e.message}")
             }
         }
-        handler.postDelayed(bondingTimeout!!, 10_000)
+        handler.postDelayed(bondingTimeout!!, 20_000)
     }
 
     private fun clearBondReceiver() {
@@ -460,8 +470,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
             audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
         }
-        requestHfp(device)
-        takeBusy = false
+        requestHfp(device) { takeBusy = false }
     }
 
     private fun failLeLink(device: BluetoothDevice) {
@@ -552,13 +561,15 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         closeGatt()
         log("TAKE: gave up")
         handler.post {
-            android.widget.Toast.makeText(context, "Could not take the speaker", android.widget.Toast.LENGTH_LONG).show()
-        }
-        if (!takeLinkFailed && Shell.checkPermission()) {
             log("TAKE: radio reset after twin fallback")
-            runShellFallback(device)
+            try {
+                android.widget.Toast.makeText(context, "Could not take the speaker", android.widget.Toast.LENGTH_LONG).show()
+            } catch (e: Throwable) {
+                log("TAKE: crash ${e.message}")
+            } finally {
+                takeBusy = false
+            }
         }
-        takeBusy = false
     }
 
     private fun stealBondedClassic(device: BluetoothDevice) {
@@ -602,19 +613,27 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
     }
 
-    private fun requestHfp(device: BluetoothDevice) {
+    private fun requestHfp(device: BluetoothDevice, onComplete: (() -> Unit)? = null) {
         log("TAKE: HFP follow-up")
-        adapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
+        val localAdapter = adapter
+        if (localAdapter == null) {
+            onComplete?.invoke()
+            return
+        }
+        localAdapter.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
             override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
                 try {
                     proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device)
                     log("HFP: connect requested")
                 } catch (e: Exception) {
                     log("HFP: connect failed: ${e.javaClass.simpleName}")
+                } finally {
+                    onComplete?.invoke()
                 }
             }
 
             override fun onServiceDisconnected(profile: Int) {
+                onComplete?.invoke()
             }
         }, BluetoothProfile.HEADSET)
     }
@@ -746,32 +765,36 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         val tries = intArrayOf(0)
         val retry = object : Runnable {
             override fun run() {
-                if (bondingReceiver !== receiver) return
-                if (device.bondState == BluetoothDevice.BOND_BONDED) {
-                    clearBond(receiver)
-                    onBonded()
-                    return
-                }
-                tries[0]++
-                if (tries[0] > 3) {
-                    log("Pairing: gave up after 3 tries; put the speaker in pairing mode")
-                    clearBond(receiver)
-                    runShellFallback(device)
-                    return
-                }
-                if (device.bondState == BluetoothDevice.BOND_NONE) {
-                    try {
-                        if (removeBond(device)) log("Pairing: cleared stale bond")
-                    } catch (_: Exception) {
-                    }
-                }
-                log("Pairing: createBond attempt ${tries[0]}")
                 try {
-                    if (!device.createBond()) log("Pairing: createBond returned false")
-                } catch (e: Exception) {
-                    log("Pairing: createBond threw ${e.javaClass.simpleName}")
+                    if (bondingReceiver !== receiver) return
+                    if (device.bondState == BluetoothDevice.BOND_BONDED) {
+                        clearBond(receiver)
+                        onBonded()
+                        return
+                    }
+                    tries[0]++
+                    if (tries[0] > 3) {
+                        log("Pairing: gave up after 3 tries; put the speaker in pairing mode")
+                        clearBond(receiver)
+                        runShellFallback(device)
+                        return
+                    }
+                    if (device.bondState == BluetoothDevice.BOND_NONE) {
+                        try {
+                            if (removeBond(device)) log("Pairing: cleared stale bond")
+                        } catch (_: Exception) {
+                        }
+                    }
+                    log("Pairing: createBond attempt ${tries[0]}")
+                    try {
+                        if (!device.createBond()) log("Pairing: createBond returned false")
+                    } catch (e: Exception) {
+                        log("Pairing: createBond threw ${e.javaClass.simpleName}")
+                    }
+                    handler.postDelayed(this, 12_000)
+                } catch (e: Throwable) {
+                    log("TAKE: crash ${e.message}")
                 }
-                handler.postDelayed(this, 12_000)
             }
         }
         handler.post(retry)
@@ -846,22 +869,29 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
         handler.postDelayed({
-            if (matched) return@postDelayed
-            clearClassicTwinReceiver(receiver)
-            localAdapter.cancelDiscovery()
-            val best = candidates
-                .sortedByDescending { it.second }
-                .firstOrNull()
-            val twin = if (best == null) {
-                null
-            } else {
-                val strongestRssi = best.second
-                candidates
-                    .filter { strongestRssi - it.second <= 12 }
-                    .maxByOrNull { it.second }
-                    ?.first
+            try {
+                if (matched) return@postDelayed
+                clearClassicTwinReceiver(receiver)
+                localAdapter.cancelDiscovery()
+                val best = candidates
+                    .sortedByDescending { it.second }
+                    .firstOrNull()
+                val twin = if (best == null) {
+                    null
+                } else {
+                    val strongestRssi = best.second
+                    candidates
+                        .filter { strongestRssi - it.second <= 12 }
+                        .maxByOrNull { it.second }
+                        ?.first
+                }
+                onResolved(twin)
+            } catch (e: Throwable) {
+                log("TAKE: crash ${e.message}")
+                clearClassicTwinReceiver(receiver)
+                localAdapter.cancelDiscovery()
+                onResolved(null)
             }
-            onResolved(twin)
         }, 12_000)
     }
 

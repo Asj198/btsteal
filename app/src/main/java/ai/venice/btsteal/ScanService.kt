@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import ai.venice.btsteal.model.BluetoothCoD
 import java.util.LinkedHashMap
 
 class ScanService : LifecycleService() {
@@ -36,6 +37,7 @@ class ScanService : LifecycleService() {
         const val EXTRA_RSSI = "rssi"
         const val EXTRA_TRANSPORT = "transport"
         const val EXTRA_BONDED = "bonded"
+        const val EXTRA_COD = "cod"
         const val EXTRA_SHOW_ALL = "show_all"
         const val ACTION_UPDATE_FILTER = "ai.venice.btsteal.action.UPDATE_FILTER"
 
@@ -88,7 +90,7 @@ class ScanService : LifecycleService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var scannerRunning = false
-    private var showAllDevices = true
+    private var showAllDevices = false
     private val repo by lazy { DeviceRepo(this) }
     private var classicReceiver: BroadcastReceiver? = null
 
@@ -97,29 +99,26 @@ class ScanService : LifecycleService() {
             val device = result.device
             rememberDevice(device)
             val name = result.scanRecord?.deviceName ?: device.name
-            val uuids = result.scanRecord?.serviceUuids
-                ?.map { it.uuid.toString().lowercase() }
-                .orEmpty()
-            val advertisesSpeaker = uuids.any { uuid ->
-                uuid.startsWith("0000110b") || uuid.startsWith("00001108")
-            }
-            if (!showAllDevices && uuids.isNotEmpty() && !advertisesSpeaker &&
-                device.bondState != BluetoothDevice.BOND_BONDED
-            ) return
+            val cod = BluetoothCoD.fromAdvertisingBytes(result.scanRecord?.bytes)
+            if (!showAllDevices && !BluetoothCoD.isAudioVideo(cod)) return
             val transport = when (device.type) {
                 BluetoothDevice.DEVICE_TYPE_LE -> "LE-only"
                 BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
                 else -> "BLE"
             }
-            publish(device.address, name ?: "Unknown speaker", result.rssi, transport, device.bondState)
+            publish(device.address, name ?: "Unknown speaker", result.rssi, transport, device.bondState, cod)
         }
     }
 
     private val stopScanRunnable = Runnable {
-        stopScanning()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        sendBroadcast(Intent(ACTION_SCAN_STOPPED).setPackage(packageName))
-        stopSelf()
+        try {
+            stopScanning()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            sendBroadcast(Intent(ACTION_SCAN_STOPPED).setPackage(packageName))
+            stopSelf()
+        } catch (e: Throwable) {
+            android.util.Log.e("BtSteal", "TAKE: crash ${e.message}")
+        }
     }
 
     override fun onCreate() {
@@ -130,7 +129,7 @@ class ScanService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_UPDATE_FILTER) {
-            showAllDevices = intent.getBooleanExtra(EXTRA_SHOW_ALL, true)
+            showAllDevices = intent.getBooleanExtra(EXTRA_SHOW_ALL, false)
             return START_STICKY
         }
         if (intent?.action == ACTION_STOP_SCAN) {
@@ -140,7 +139,7 @@ class ScanService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        showAllDevices = intent?.getBooleanExtra(EXTRA_SHOW_ALL, true) ?: showAllDevices
+        showAllDevices = intent?.getBooleanExtra(EXTRA_SHOW_ALL, false) ?: showAllDevices
         startForeground(1001, notification())
         startScanning()
         return START_STICKY
@@ -163,6 +162,16 @@ class ScanService : LifecycleService() {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                         ?: return
                     rememberDevice(device)
+                    val cod = device.bluetoothClass?.deviceClass
+                    if (!showAllDevices && !BluetoothCoD.isAudioVideo(cod)) return
+                    publish(
+                        device.address,
+                        device.name ?: "Unknown speaker",
+                        -127,
+                        "BR/EDR",
+                        device.bondState,
+                        cod
+                    )
                 }
             }
             classicReceiver = receiver
@@ -213,7 +222,7 @@ class ScanService : LifecycleService() {
         classicReceiver = null
     }
 
-    private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int) {
+    private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int, cod: Int?) {
         val bonded = bondState == BluetoothDevice.BOND_BONDED
         val entry = ai.venice.btsteal.model.DeviceEntry(
             mac = mac,
@@ -222,7 +231,8 @@ class ScanService : LifecycleService() {
             transport = transport,
             bonded = bonded,
             currentlyVisible = true,
-            lastSeen = System.currentTimeMillis()
+            lastSeen = System.currentTimeMillis(),
+            cod = cod
         )
         repo.persist(entry)
         sendBroadcast(Intent(ACTION_DEVICE).apply {
@@ -232,6 +242,7 @@ class ScanService : LifecycleService() {
             putExtra(EXTRA_RSSI, rssi)
             putExtra(EXTRA_TRANSPORT, transport)
             putExtra(EXTRA_BONDED, bonded)
+            putExtra(EXTRA_COD, cod ?: -1)
         })
     }
 

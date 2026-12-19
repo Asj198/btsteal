@@ -16,6 +16,7 @@ class DeviceRepo(context: Context) {
             .put("lastSeen", entry.lastSeen)
             .put("bonded", entry.bonded)
             .put("transport", entry.transport)
+        entry.cod?.let { json.put("cod", it) }
         prefs.edit().putString(entry.mac, json.toString()).apply()
     }
 
@@ -31,7 +32,8 @@ class DeviceRepo(context: Context) {
                     transport = json.optString("transport", "cache"),
                     bonded = json.optBoolean("bonded", false),
                     currentlyVisible = false,
-                    lastSeen = json.optLong("lastSeen", 0L)
+                    lastSeen = json.optLong("lastSeen", 0L),
+                    cod = if (json.has("cod")) json.optInt("cod") else null
                 )
             } catch (_: Exception) {
                 null

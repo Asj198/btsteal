@@ -32,6 +32,7 @@ import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import ai.venice.btsteal.model.DeviceEntry
+import ai.venice.btsteal.model.BluetoothCoD
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.Chip
@@ -54,7 +55,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var scanRunning = false
     private var debouncePending = false
-    private var showAllDevices = true
+    private var showAllDevices = false
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == 4242) updateShizukuStatus(grantResult == PackageManager.PERMISSION_GRANTED)
@@ -71,7 +72,8 @@ class MainActivity : AppCompatActivity() {
                 transport = intent.getStringExtra(ScanService.EXTRA_TRANSPORT) ?: "BR/EDR",
                 bonded = intent.getBooleanExtra(ScanService.EXTRA_BONDED, false),
                 currentlyVisible = true,
-                lastSeen = System.currentTimeMillis()
+                lastSeen = System.currentTimeMillis(),
+                cod = intent.getIntExtra(ScanService.EXTRA_COD, -1).takeIf { it >= 0 }
             )
             visible[mac.uppercase()] = entry
             repo.persist(entry)
@@ -260,8 +262,12 @@ class MainActivity : AppCompatActivity() {
         if (debouncePending) return
         debouncePending = true
         mainHandler.postDelayed({
-            debouncePending = false
-            updateUi()
+            try {
+                debouncePending = false
+                updateUi()
+            } catch (e: Throwable) {
+                log("TAKE: crash ${e.message}")
+            }
         }, 400)
     }
 
@@ -279,7 +285,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val sorted = merged.values
-            .filter { showAllDevices || it.bonded || it.currentlyVisible }
+            .filter { showAllDevices || BluetoothCoD.isAudioVideo(it.cod) }
             .sortedWith(
                 compareByDescending<DeviceEntry> { it.bonded }
                     .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }
@@ -421,7 +427,13 @@ class MainActivity : AppCompatActivity() {
             val output = Shell.run("svc bluetooth disable; sleep 1; svc bluetooth enable")
             mainHandler.post {
                 log("RESET BT: ${output.replace('\n', ' ')}")
-                mainHandler.postDelayed({ mergeCacheAddresses() }, 4000)
+                mainHandler.postDelayed({
+                    try {
+                        mergeCacheAddresses()
+                    } catch (e: Throwable) {
+                        log("TAKE: crash ${e.message}")
+                    }
+                }, 4000)
             }
         }.start()
     }
