@@ -225,7 +225,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                                 changed.setPairingConfirmation(true)
                                 log("TAKE: pairing confirmation accepted")
                             }
-                            if (variant == BluetoothDevice.PAIRING_VARIANT_PASSKEY) {
+                            if (variant == pairingVariantPasskey()) {
                                 setPairingPasskey(changed, 0)
                                 log("TAKE: sent passkey 000000")
                             }
@@ -725,6 +725,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             BluetoothDevice::class.java.getField("PAIRING_VARIANT_CONSENT").getInt(null)
         } catch (_: Exception) {
             3
+        }
+
+    private fun pairingVariantPasskey(): Int =
+        try {
+            BluetoothDevice::class.java.getField("PAIRING_VARIANT_PASSKEY").getInt(null)
+        } catch (_: Exception) {
+            1
         }
 
     private fun pairingVariantDisplayPasskey(): Int =
