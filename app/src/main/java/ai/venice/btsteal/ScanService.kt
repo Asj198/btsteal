@@ -1,0 +1,207 @@
+package ai.venice.btsteal
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import androidx.lifecycle.LifecycleService
+
+class ScanService : LifecycleService() {
+    companion object {
+        const val ACTION_STOP_SCAN = "ai.venice.btsteal.action.STOP_SCAN"
+        const val ACTION_SCAN_STOPPED = "ai.venice.btsteal.action.SCAN_STOPPED"
+        const val ACTION_DEVICE = "ai.venice.btsteal.action.DEVICE"
+        const val EXTRA_MAC = "mac"
+        const val EXTRA_NAME = "name"
+        const val EXTRA_RSSI = "rssi"
+        const val EXTRA_TRANSPORT = "transport"
+        const val EXTRA_BONDED = "bonded"
+
+        fun start(context: Context) {
+            val intent = Intent(context, ScanService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, ScanService::class.java).setAction(ACTION_STOP_SCAN))
+        }
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var scannerRunning = false
+    private var classicRunning = false
+    private val repo by lazy { DeviceRepo(this) }
+
+    private val classicReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothDevice.ACTION_FOUND) return
+            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+            publish(device.address, device.name ?: "Unknown speaker", rssi, "BR/EDR", device.bondState)
+        }
+    }
+
+    private val leCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val device = result.device
+            val name = result.scanRecord?.deviceName ?: device.name
+            publish(device.address, name ?: "Unknown speaker", result.rssi, "BLE", device.bondState)
+        }
+    }
+
+    private val stopScanRunnable = Runnable {
+        stopScanning()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        sendBroadcast(Intent(ACTION_SCAN_STOPPED).setPackage(packageName))
+        stopSelf()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_STOP_SCAN) {
+            stopScanning()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            sendBroadcast(Intent(ACTION_SCAN_STOPPED).setPackage(packageName))
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startForeground(1001, notification())
+        startScanning()
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        stopScanning()
+        super.onDestroy()
+    }
+
+    private fun startScanning() {
+        if (scannerRunning || classicRunning) return
+        val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = manager.adapter
+        if (adapter == null) return
+        try {
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build()
+            adapter.bluetoothLeScanner?.startScan(emptyList<ScanFilter>(), settings, leCallback)
+            scannerRunning = true
+        } catch (_: SecurityException) {
+            scannerRunning = false
+        }
+        try {
+            registerReceiver(classicReceiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
+            adapter.startDiscovery()
+            classicRunning = true
+        } catch (_: SecurityException) {
+            classicRunning = false
+        }
+        handler.postDelayed(stopScanRunnable, 60_000)
+    }
+
+    private fun stopScanning() {
+        handler.removeCallbacks(stopScanRunnable)
+        if (scannerRunning) {
+            try {
+                val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                adapter?.bluetoothLeScanner?.stopScan(leCallback)
+            } catch (_: SecurityException) {
+            }
+            scannerRunning = false
+        }
+        if (classicRunning) {
+            try {
+                unregisterReceiver(classicReceiver)
+                getSystemBluetoothManager().cancelDiscovery()
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
+            }
+            classicRunning = false
+        }
+    }
+
+    private fun getSystemBluetoothManager(): BluetoothAdapter =
+        (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+
+    private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int) {
+        val bonded = bondState == BluetoothDevice.BOND_BONDED
+        val entry = ai.venice.btsteal.model.DeviceEntry(
+            mac = mac,
+            name = name,
+            rssi = rssi,
+            transport = transport,
+            bonded = bonded,
+            currentlyVisible = true,
+            lastSeen = System.currentTimeMillis()
+        )
+        repo.persist(entry)
+        sendBroadcast(Intent(ACTION_DEVICE).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_MAC, mac)
+            putExtra(EXTRA_NAME, name)
+            putExtra(EXTRA_RSSI, rssi)
+            putExtra(EXTRA_TRANSPORT, transport)
+            putExtra(EXTRA_BONDED, bonded)
+        })
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = getSystemService(NotificationManager::class.java)
+            val channel = NotificationChannel(
+                "btsteal_scan",
+                "Bluetooth scanning",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun notification(): Notification {
+        val stopIntent = Intent(this, ScanService::class.java).setAction(ACTION_STOP_SCAN)
+        val stopPending = PendingIntent.getService(
+            this,
+            1002,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val openPending = PendingIntent.getActivity(
+            this,
+            1003,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, "btsteal_scan")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("BtSteal scanning")
+            .setContentText("Looking for nearby Bluetooth speakers")
+            .setContentIntent(openPending)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_delete, "Stop", stopPending)
+            .build()
+    }
+}
