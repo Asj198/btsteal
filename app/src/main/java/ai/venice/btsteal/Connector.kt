@@ -112,56 +112,60 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     fun take(device: BluetoothDevice) {
-        log("TAKE: type=${device.type}")
-        if (takeBusy) {
-            log("TAKE: busy, ignored")
-            return
-        }
-        takeBusy = true
-        var target = device
-        if (target.type == BluetoothDevice.DEVICE_TYPE_UNKNOWN &&
-            target.bondState != BluetoothDevice.BOND_BONDED
-        ) {
-            log("TAKE: unknown type, waiting 500 ms for cache")
-            try {
-                Thread.sleep(500)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        try {
+            log("TAKE: type=${device.type}")
+            if (takeBusy) {
+                log("TAKE: busy, ignored")
+                return
             }
-            target = ScanService.deviceFor(target.address) ?: target
-        }
-        log("TAKE: ${target.address}")
-        takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
-        if (target.type != BluetoothDevice.DEVICE_TYPE_CLASSIC) {
+            takeBusy = true
+            var target = device
+            if (target.type == BluetoothDevice.DEVICE_TYPE_UNKNOWN &&
+                target.bondState != BluetoothDevice.BOND_BONDED
+            ) {
+                log("TAKE: unknown type, waiting 500 ms for cache")
+                try {
+                    Thread.sleep(500)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                target = ScanService.deviceFor(target.address) ?: target
+            }
+            log("TAKE: ${target.address}")
+            takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
+
+            if (target.bondState == BluetoothDevice.BOND_BONDED) {
+                log("TAKE: already bonded")
+                takeViaA2dp(target, target.name ?: "Unknown speaker")
+                return
+            }
+
+            if (target.type != BluetoothDevice.DEVICE_TYPE_LE) {
+                log("TAKE: classic path")
+                takeName = target.name ?: "Unknown speaker"
+                registerBondReceiver(target)
+                try {
+                    if (!target.createBond()) log("TAKE: bond request returned false")
+                    scheduleBondTimeout(target)
+                } catch (e: Exception) {
+                    log("TAKE: bond request failed ${e.javaClass.simpleName}")
+                    finishTakeFailure(target)
+                }
+                return
+            }
+
             adapter?.cancelDiscovery()
-        }
-        ScanService.stop(context)
-        closeGatt()
-        takeLinkConnected = false
-        takeLinkFailed = false
-        takeGattRetrying = false
+            ScanService.stop(context)
+            closeGatt()
+            takeLinkConnected = false
+            takeLinkFailed = false
+            takeGattRetrying = false
 
-        if (target.bondState == BluetoothDevice.BOND_BONDED) {
-            log("TAKE: already bonded")
-            takeViaA2dp(target, target.name ?: "Unknown speaker")
-            return
+            startTakeGatt(target, false)
+        } catch (e: Throwable) {
+            log("TAKE: crash ${e.message}")
+            takeBusy = false
         }
-
-        if (target.type == BluetoothDevice.DEVICE_TYPE_DUAL) {
-            log("TAKE: dual-mode, classic path")
-            takeName = target.name ?: "Unknown speaker"
-            registerBondReceiver(target)
-            try {
-                if (!target.createBond()) log("TAKE: bond request returned false")
-                scheduleBondTimeout(target)
-            } catch (e: Exception) {
-                log("TAKE: bond request failed ${e.javaClass.simpleName}")
-                finishTakeFailure(target)
-            }
-            return
-        }
-
-        startTakeGatt(target, false)
     }
 
     private fun startTakeGatt(device: BluetoothDevice, retrying: Boolean) {
