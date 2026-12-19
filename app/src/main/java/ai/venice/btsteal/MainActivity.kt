@@ -128,7 +128,16 @@ class MainActivity : AppCompatActivity() {
         adapter = DevAdapter(
             this,
             onTake = { entry ->
-                val device = ScanService.deviceFor(entry.mac)
+                val scannedDevice = ScanService.deviceFor(entry.mac)
+                if (scannedDevice == null) {
+                    log("TAKE: scanInstance=false")
+                    try {
+                        Thread.sleep(300)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+                val device = scannedDevice
                     ?: (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
                         ?.getRemoteDevice(entry.mac)
                 if (device != null) connector.take(device)
