@@ -39,6 +39,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var takeGattRetrying = false
     private var takeLinkTimeout: Runnable? = null
     private var bondingTimeout: Runnable? = null
+    private var takeVisibleMacs: Set<String> = emptySet()
     private val repo by lazy { DeviceRepo(context) }
     private val connectedMacs = ConcurrentHashMap<String, Long>()
 
@@ -118,6 +119,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
         takeBusy = true
         log("TAKE: ${device.address}")
+        takeVisibleMacs = ScanService.liveDevices.keys.map { it.uppercase() }.toSet()
         adapter?.cancelDiscovery()
         ScanService.stop(context)
         closeGatt()
@@ -151,11 +153,14 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         takeLinkFailed = false
         registerBondReceiver(device)
         log("TAKE: connecting GATT over LE")
+        val addressType = try {
+            BluetoothDevice::class.java.getMethod("getAddressType").invoke(device) as? Int
+        } catch (_: Exception) {
+            null
+        }
+        log("TAKE: addressType=${addressType ?: "unknown"}")
         try {
-            gatt = device.connectGatt(
-                context,
-                false,
-                object : BluetoothGattCallback() {
+            val callback = object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                         log("TAKE: gatt state=$newState status=$status")
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -206,9 +211,17 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                         log("TAKE: persisted name $name")
                         requestLeBond(device)
                     }
-                },
-                BluetoothDevice.TRANSPORT_LE
-            )
+            }
+            val gattResult = if (retrying) {
+                log("TAKE: autoConnect retry")
+                device.connectGatt(context, true, callback, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            }
+            gatt = gattResult
+            if (gattResult == null) {
+                log("TAKE: connectGatt returned null")
+            }
             log("TAKE: connectGatt requested")
             takeLinkTimeout?.let { handler.removeCallbacks(it) }
             takeLinkTimeout = Runnable {
@@ -436,7 +449,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         clearBondReceiver()
         log("TAKE: LE link failed")
         if (takeGattRetrying) {
-            finishTakeFailure(device)
+            sweepCacheAndFinish(device)
         } else {
             resetRadioAndRetryGatt(device)
         }
@@ -465,13 +478,59 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
     }
 
+    private fun sweepCacheAndFinish(device: BluetoothDevice) {
+        executor.execute {
+            if (!Shell.checkPermission()) {
+                log("TAKE: cache sweep exhausted")
+                handler.post { finishTakeFailure(device) }
+                return@execute
+            }
+            val cached = parseCacheAddressList(Shell.run("dumpsys bluetooth_manager"))
+                .filter { mac ->
+                    val key = mac.uppercase()
+                    key != device.address.uppercase() && key !in takeVisibleMacs
+                }
+                .take(12)
+            if (cached.isEmpty()) {
+                log("TAKE: cache sweep exhausted")
+                handler.post { finishTakeFailure(device) }
+                return@execute
+            }
+            getA2dpProxy { proxy ->
+                executor.execute {
+                    for (mac in cached) {
+                        val cachedDevice = try {
+                            adapter?.getRemoteDevice(mac)
+                        } catch (_: Exception) {
+                            null
+                        } ?: continue
+                        try {
+                            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                                .invoke(proxy, cachedDevice)
+                        } catch (e: Exception) {
+                            log("TAKE: cache sweep connect failed ${e.javaClass.simpleName}")
+                            continue
+                        }
+                        if (awaitConnected(mac, 2_000)) {
+                            log("TAKE: cache sweep hit")
+                            handler.post { finishTakeSuccess(cachedDevice) }
+                            return@execute
+                        }
+                    }
+                    log("TAKE: cache sweep exhausted")
+                    handler.post { finishTakeFailure(device) }
+                }
+            }
+        }
+    }
+
     private fun finishTakeFailure(device: BluetoothDevice) {
         closeGatt()
         log("TAKE: gave up")
         handler.post {
             android.widget.Toast.makeText(context, "Could not take the speaker", android.widget.Toast.LENGTH_LONG).show()
         }
-        if (Shell.checkPermission()) {
+        if (!takeLinkFailed && Shell.checkPermission()) {
             log("TAKE: radio reset after twin fallback")
             runShellFallback(device)
         }

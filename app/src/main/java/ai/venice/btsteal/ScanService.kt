@@ -11,16 +11,21 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import java.util.concurrent.ConcurrentHashMap
 
 class ScanService : LifecycleService() {
     companion object {
+        val liveDevices = ConcurrentHashMap<String, BluetoothDevice>()
+
         const val ACTION_STOP_SCAN = "ai.venice.btsteal.action.STOP_SCAN"
         const val ACTION_SCAN_STOPPED = "ai.venice.btsteal.action.SCAN_STOPPED"
         const val ACTION_DEVICE = "ai.venice.btsteal.action.DEVICE"
@@ -53,16 +58,21 @@ class ScanService : LifecycleService() {
         fun stop(context: Context) {
             context.startService(Intent(context, ScanService::class.java).setAction(ACTION_STOP_SCAN))
         }
+
+        fun deviceFor(mac: String): BluetoothDevice? =
+            liveDevices[mac.uppercase()]
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private var scannerRunning = false
     private var showAllDevices = true
     private val repo by lazy { DeviceRepo(this) }
+    private var classicReceiver: BroadcastReceiver? = null
 
     private val leCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
+            device.address?.let { liveDevices[it.uppercase()] = device }
             val name = result.scanRecord?.deviceName ?: device.name
             val uuids = result.scanRecord?.serviceUuids
                 ?.map { it.uuid.toString().lowercase() }
@@ -123,11 +133,35 @@ class ScanService : LifecycleService() {
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = manager.adapter
         if (adapter == null) return
+        if (classicReceiver == null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: Intent) {
+                    val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                        ?: return
+                    liveDevices[device.address.uppercase()] = device
+                }
+            }
+            classicReceiver = receiver
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(
+                        receiver,
+                        IntentFilter(BluetoothDevice.ACTION_FOUND),
+                        Context.RECEIVER_NOT_EXPORTED
+                    )
+                } else {
+                    registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
+                }
+            } catch (_: Exception) {
+                classicReceiver = null
+            }
+        }
         try {
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
             adapter.bluetoothLeScanner?.startScan(emptyList<ScanFilter>(), settings, leCallback)
+            adapter.startDiscovery()
             scannerRunning = true
         } catch (_: SecurityException) {
             scannerRunning = false
@@ -137,14 +171,23 @@ class ScanService : LifecycleService() {
 
     private fun stopScanning() {
         handler.removeCallbacks(stopScanRunnable)
+        liveDevices.clear()
         if (scannerRunning) {
             try {
                 val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
                 adapter?.bluetoothLeScanner?.stopScan(leCallback)
+                adapter?.cancelDiscovery()
             } catch (_: SecurityException) {
             }
             scannerRunning = false
         }
+        classicReceiver?.let { receiver ->
+            try {
+                unregisterReceiver(receiver)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        classicReceiver = null
     }
 
     private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int) {

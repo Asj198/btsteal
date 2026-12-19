@@ -128,8 +128,9 @@ class MainActivity : AppCompatActivity() {
         adapter = DevAdapter(
             this,
             onTake = { entry ->
-                val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                    ?.getRemoteDevice(entry.mac)
+                val device = ScanService.deviceFor(entry.mac)
+                    ?: (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                        ?.getRemoteDevice(entry.mac)
                 if (device != null) connector.take(device)
             },
             onLongPress = { entry -> showDeviceSheet(entry) }
@@ -363,8 +364,9 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "No bonded speakers saved", Toast.LENGTH_SHORT).show()
             return
         }
-        val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-            ?.getRemoteDevice(target.mac)
+        val device = ScanService.deviceFor(target.mac)
+            ?: (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                ?.getRemoteDevice(target.mac)
         if (device != null) connector.take(device)
     }
 
