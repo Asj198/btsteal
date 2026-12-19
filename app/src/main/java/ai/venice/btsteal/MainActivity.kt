@@ -26,7 +26,6 @@ import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.EditText
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -36,7 +35,6 @@ import ai.venice.btsteal.model.DeviceEntry
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.Chip
-import androidx.appcompat.app.AlertDialog
 import rikka.shizuku.Shizuku
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var emptyState: TextView
     private lateinit var scanButton: Button
     private lateinit var shizukuChip: Chip
+    private lateinit var manualMac: AutoCompleteTextView
     private val visible = linkedMapOf<String, DeviceEntry>()
     private val logLines = mutableListOf<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -114,6 +113,7 @@ class MainActivity : AppCompatActivity() {
         emptyState = findViewById(R.id.emptyState)
         scanButton = findViewById(R.id.scanButton)
         shizukuChip = findViewById(R.id.shizukuChip)
+        manualMac = findViewById(R.id.manualMac)
         connector = Connector(this, ::log)
 
         logPane.movementMethod = ScrollingMovementMethod()
@@ -126,16 +126,24 @@ class MainActivity : AppCompatActivity() {
 
         adapter = DevAdapter(
             this,
-            onSteal = { entry ->
-                val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                    ?.getRemoteDevice(entry.mac)
-                if (device != null) connector.steal(device)
-            },
+            onA2dp = { entry -> connectByMac(entry.mac, a2dp = true) },
+            onHfp = { entry -> connectByMac(entry.mac, hfp = true) },
+            onBle = { entry -> connector.connectGatt(entry.mac) },
             onLongPress = { entry -> showDeviceSheet(entry) }
         )
         findViewById<RecyclerView>(R.id.deviceList).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             this.adapter = this@MainActivity.adapter
+        }
+
+        manualMac.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, repo.macs()))
+        findViewById<Button>(R.id.connectMacButton).setOnClickListener {
+            val mac = manualMac.text.toString().trim().uppercase()
+            if (!BluetoothAdapter.checkBluetoothAddress(mac)) {
+                Toast.makeText(this, "Invalid Bluetooth MAC address", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            connectByMac(mac, a2dp = true)
         }
 
         scanButton.setOnClickListener {
@@ -174,13 +182,13 @@ class MainActivity : AppCompatActivity() {
     private fun registerReceivers() {
         val serviceFilter = IntentFilter(ScanService.ACTION_DEVICE)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(serviceReceiver, serviceFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(serviceReceiver, serviceFilter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(serviceReceiver, serviceFilter)
         }
         val stoppedFilter = IntentFilter(ScanService.ACTION_SCAN_STOPPED)
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(scanStoppedReceiver, stoppedFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(scanStoppedReceiver, stoppedFilter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(scanStoppedReceiver, stoppedFilter)
         }
@@ -189,7 +197,7 @@ class MainActivity : AppCompatActivity() {
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(connectionReceiver, connectionFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(connectionReceiver, connectionFilter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(connectionReceiver, connectionFilter)
         }
@@ -259,6 +267,17 @@ class MainActivity : AppCompatActivity() {
         emptyState.visibility = if (sorted.isEmpty()) View.VISIBLE else View.GONE
     }
 
+    private fun connectByMac(mac: String, a2dp: Boolean = false, hfp: Boolean = false) {
+        val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (adapter == null) {
+            log("Bluetooth: adapter unavailable")
+            return
+        }
+        val device = adapter.getRemoteDevice(mac)
+        if (a2dp) connector.connectA2dp(device)
+        if (hfp) connector.connectHfp(device)
+    }
+
     private fun showDeviceSheet(entry: DeviceEntry) {
         val dialog = BottomSheetDialog(this)
         val sheet = LinearLayout(this).apply {
@@ -278,6 +297,11 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
+        action("Steal audio") {
+            val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                ?.getRemoteDevice(entry.mac)
+            if (device != null) connector.steal(device)
+        }
         action("Copy MAC") {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Bluetooth MAC", entry.mac))
@@ -288,46 +312,27 @@ class MainActivity : AppCompatActivity() {
             visible.remove(entry.mac.uppercase())
             updateUi()
         }
+        action("Force-pair") {
+            val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                ?.getRemoteDevice(entry.mac)
+            if (device?.bondState != BluetoothDevice.BOND_BONDED) {
+                device?.createBond()
+            }
+            log("Force-pair requested for ${entry.mac}")
+        }
         dialog.setContentView(sheet)
         dialog.show()
-    }
-
-    private fun showManualMacDialog() {
-        val input = EditText(this).apply {
-            hint = getString(R.string.manual_mac_hint)
-            setTextColor(getColor(android.R.color.white))
-            setHintTextColor(getColor(android.R.color.darker_gray))
-            setTypeface(typeface, android.graphics.Typeface.NORMAL)
-            inputType = android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Manual MAC")
-            .setView(input)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Steal") { _, _ ->
-                val mac = input.text.toString().trim().uppercase()
-                if (!BluetoothAdapter.checkBluetoothAddress(mac)) {
-                    Toast.makeText(this, "Invalid Bluetooth MAC address", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                    ?.getRemoteDevice(mac)
-                if (device != null) connector.steal(device)
-            }
-            .show()
     }
 
     private fun showOverflow(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menu.add("Shizuku permission")
-        popup.menu.add("Manual MAC")
         popup.menu.add("Steal best bonded")
         popup.menu.add("Refresh Bluetooth cache")
         popup.menu.add("Clear log")
         popup.setOnMenuItemClickListener { item: MenuItem ->
             when (item.title) {
                 "Shizuku permission" -> Shell.requestPermission(4242)
-                "Manual MAC" -> showManualMacDialog()
                 "Steal best bonded" -> stealBest()
                 "Refresh Bluetooth cache" -> mergeCacheAddresses()
                 "Clear log" -> {

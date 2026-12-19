@@ -10,6 +10,5 @@
     <string name="a2dp">A2DP</string>
     <string name="hfp">HFP</string>
     <string name="ble">BLE</string>
-    <string name="steal">Steal</string>
     <string name="empty_scanning">Scanning… move closer to the target.</string>
 </resources>

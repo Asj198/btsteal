@@ -12,7 +12,9 @@ import ai.venice.btsteal.model.DeviceEntry
 
 class DevAdapter(
     private val context: Context,
-    private val onSteal: (DeviceEntry) -> Unit,
+    private val onA2dp: (DeviceEntry) -> Unit,
+    private val onHfp: (DeviceEntry) -> Unit,
+    private val onBle: (DeviceEntry) -> Unit,
     private val onLongPress: (DeviceEntry) -> Unit
 ) : RecyclerView.Adapter<DevAdapter.ViewHolder>() {
     private val items = mutableListOf<DeviceEntry>()
@@ -39,7 +41,9 @@ class DevAdapter(
         holder.bond.text = if (entry.bonded) "bonded" else "not bonded"
         holder.bars.progress = rssiBars(entry.rssi)
         holder.itemView.alpha = if (entry.currentlyVisible) 1f else 0.55f
-        holder.steal.setOnClickListener { onSteal(entry) }
+        holder.a2dp.setOnClickListener { onA2dp(entry) }
+        holder.hfp.setOnClickListener { onHfp(entry) }
+        holder.ble.setOnClickListener { onBle(entry) }
         holder.itemView.setOnLongClickListener {
             onLongPress(entry)
             true
@@ -66,6 +70,8 @@ class DevAdapter(
         val transport: TextView = view.findViewById(R.id.transportBadge)
         val bond: TextView = view.findViewById(R.id.bondBadge)
         val bars: ProgressBar = view.findViewById(R.id.rssiBars)
-        val steal: Button = view.findViewById(R.id.stealButton)
+        val a2dp: Button = view.findViewById(R.id.a2dpButton)
+        val hfp: Button = view.findViewById(R.id.hfpButton)
+        val ble: Button = view.findViewById(R.id.bleButton)
     }
 }
