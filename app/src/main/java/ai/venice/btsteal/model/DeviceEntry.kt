@@ -2,7 +2,7 @@ package ai.venice.btsteal.model
 
 data class DeviceEntry(
     val mac: String,
-    val name: String,
+    var name: String,
     var rssi: Int = -127,
     var transport: String = "BR/EDR",
     var bonded: Boolean = false,

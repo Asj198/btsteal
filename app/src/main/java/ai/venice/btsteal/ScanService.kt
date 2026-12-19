@@ -64,7 +64,12 @@ class ScanService : LifecycleService() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
             val name = result.scanRecord?.deviceName ?: device.name
-            publish(device.address, name ?: "Unknown speaker", result.rssi, "BLE", device.bondState)
+            val transport = when (device.type) {
+                BluetoothDevice.DEVICE_TYPE_LE -> "LE-only"
+                BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
+                else -> "BLE"
+            }
+            publish(device.address, name ?: "Unknown speaker", result.rssi, transport, device.bondState)
         }
     }
 

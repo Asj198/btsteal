@@ -99,6 +99,21 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         log("STEAL: ${device.address}")
         adapter?.cancelDiscovery()
         ScanService.stop(context)
+        if (device.type == BluetoothDevice.DEVICE_TYPE_LE) {
+            resolveClassicTwin(device) { classic ->
+                if (classic == null) {
+                    log("STEAL: no classic twin found; put the speaker in pairing mode")
+                } else {
+                    log("STEAL: resolved classic twin ${classic.address}")
+                    stealBondedClassic(classic)
+                }
+            }
+            return
+        }
+        stealBondedClassic(device)
+    }
+
+    private fun stealBondedClassic(device: BluetoothDevice) {
         ensureBonded(device) {
             getA2dpProxy { proxy ->
                 executor.execute {
@@ -324,6 +339,91 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
     }
 
+    private fun resolveClassicTwin(device: BluetoothDevice, onResolved: (BluetoothDevice?) -> Unit) {
+        val localAdapter = adapter
+        if (localAdapter == null) {
+            log("STEAL: no classic twin found; put the speaker in pairing mode")
+            onResolved(null)
+            return
+        }
+        log("STEAL: LE-only address, resolving classic twin")
+        val expectedName = device.name?.takeIf {
+            it.isNotBlank() && !it.equals("Unknown speaker", ignoreCase = true)
+        }
+        val candidates = mutableListOf<Pair<BluetoothDevice, Int>>()
+        var matched = false
+        lateinit var receiver: BroadcastReceiver
+        receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                if (intent.action != BluetoothDevice.ACTION_FOUND || matched) return
+                val found = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+                candidates.add(found to rssi)
+                val foundName = found.name
+                if (expectedName != null &&
+                    !foundName.isNullOrBlank() &&
+                    (foundName.equals(expectedName, ignoreCase = true) ||
+                        foundName.contains(expectedName, ignoreCase = true) ||
+                        expectedName.contains(foundName, ignoreCase = true))
+                ) {
+                    matched = true
+                    clearClassicTwinReceiver(receiver)
+                    localAdapter.cancelDiscovery()
+                    onResolved(found)
+                }
+            }
+        }
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(
+                    receiver,
+                    IntentFilter(BluetoothDevice.ACTION_FOUND),
+                    Context.RECEIVER_NOT_EXPORTED
+                )
+            } else {
+                context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
+            }
+        } catch (e: Exception) {
+            log("STEAL: could not listen for classic devices: ${e.javaClass.simpleName}")
+            onResolved(null)
+            return
+        }
+        try {
+            localAdapter.startDiscovery()
+        } catch (e: Exception) {
+            clearClassicTwinReceiver(receiver)
+            log("STEAL: no classic twin found; put the speaker in pairing mode")
+            onResolved(null)
+            return
+        }
+        handler.postDelayed({
+            if (matched) return@postDelayed
+            clearClassicTwinReceiver(receiver)
+            localAdapter.cancelDiscovery()
+            val best = candidates
+                .sortedByDescending { it.second }
+                .firstOrNull()
+            val twin = if (best == null) {
+                null
+            } else {
+                val strongestRssi = best.second
+                candidates
+                    .filter { strongestRssi - it.second <= 12 }
+                    .maxByOrNull { it.second }
+                    ?.first
+            }
+            onResolved(twin)
+        }, 12_000)
+    }
+
+    private fun clearClassicTwinReceiver(receiver: BroadcastReceiver) {
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (_: IllegalArgumentException) {
+            Log.d("BtSteal", "Classic twin receiver already unregistered")
+        }
+    }
+
     private fun removeBond(device: BluetoothDevice): Boolean =
         device.javaClass.getMethod("removeBond").invoke(device) as Boolean
 
@@ -389,12 +489,10 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         val mac = device.address
         val shizukuAvailable = Shell.checkPermission()
         if (shizukuAvailable) {
-            log("Shizuku: trying cmd bluetooth_manager connect $mac")
+            log("Shizuku: cmd connect not supported on this build")
             val output = Shell.run("cmd bluetooth_manager connect $mac")
-            log("Shizuku: $output")
-            val failureMarkers = listOf("unknown command", "permission unavailable", "exception", "error")
-            if (failureMarkers.none { output.contains(it, ignoreCase = true) }) return
-            log("Shizuku: command unavailable; using Bluetooth reset fallback")
+            log("Shizuku: cmd output: ${output.replace('\n', ' ')}")
+            log("Shizuku: using Bluetooth reset fallback")
         } else {
             log("Shizuku: absent; using Bluetooth reset fallback")
         }
@@ -448,11 +546,51 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     companion object {
-        fun parseCacheAddresses(output: String): List<String> =
+        private val macRegex =
             Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}", RegexOption.IGNORE_CASE)
-                .findAll(output)
-                .map { it.value.uppercase() }
-                .distinct()
-                .toList()
+
+        fun parseCacheAddresses(output: String): Map<String, String> {
+            val addresses = linkedMapOf<String, String>()
+            var pendingName: String? = null
+            output.lineSequence().forEach { line ->
+                val mac = macRegex.find(line)?.value?.uppercase()
+                val name = extractCacheName(line)
+                if (name != null) pendingName = name
+                if (mac != null) {
+                    val backfilledName = extractCacheName(line) ?: pendingName
+                    if (!backfilledName.isNullOrBlank()) {
+                        addresses[mac] = backfilledName
+                    } else {
+                        addresses.putIfAbsent(mac, "")
+                    }
+                }
+            }
+            return addresses
+        }
+
+        fun parseCacheAddressList(output: String): List<String> =
+            parseCacheAddresses(output).keys.toList()
+
+        private fun extractCacheName(line: String): String? {
+            val namedField = Regex(
+                "(?:name|deviceName|alias)\\s*[=:]\\s*[\\\"']?([^,;\\]\\[}\\r\\n\\\"']+)",
+                RegexOption.IGNORE_CASE
+            ).find(line)?.groupValues?.getOrNull(1)?.trim()
+            if (!namedField.isNullOrBlank()) return namedField
+
+            val bracketed = Regex("\\[([^\\]]+)]\\s*$").find(line)?.groupValues?.getOrNull(1)?.trim()
+            if (!bracketed.isNullOrBlank() && !macRegex.containsMatchIn(bracketed)) return bracketed
+
+            val macMatch = macRegex.find(line)
+            if (macMatch != null) {
+                val beforeMac = line.substring(0, macMatch.range.first).trim()
+                    .trim('-', ':', '(', '[', '|').trim()
+                if (beforeMac.isNotBlank()) return beforeMac
+                val afterMac = line.substring(macMatch.range.last + 1).trim()
+                    .trim('-', ':', '(', '[', '|').trim()
+                if (afterMac.isNotBlank()) return afterMac
+            }
+            return null
+        }
     }
 }

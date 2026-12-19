@@ -369,9 +369,16 @@ class MainActivity : AppCompatActivity() {
             val output = Shell.run("dumpsys bluetooth_manager")
             val addresses = Connector.parseCacheAddresses(output)
             mainHandler.post {
-                addresses.forEach { mac ->
+                addresses.forEach { (mac, cachedName) ->
                     val entry = visible[mac] ?: repo.all().firstOrNull { it.mac.equals(mac, true) }
                         ?: DeviceEntry(mac = mac, name = "Cached speaker", transport = "cache")
+                    if (cachedName.isNotBlank() &&
+                        (entry.name.isBlank() ||
+                            entry.name.equals("Unknown speaker", ignoreCase = true) ||
+                            entry.name.equals("Cached speaker", ignoreCase = true))
+                    ) {
+                        entry.name = cachedName
+                    }
                     entry.transport = "cache"
                     entry.currentlyVisible = false
                     repo.persist(entry)
