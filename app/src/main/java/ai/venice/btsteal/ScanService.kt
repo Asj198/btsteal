@@ -20,11 +20,13 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
-import java.util.concurrent.ConcurrentHashMap
+import java.util.LinkedHashMap
 
 class ScanService : LifecycleService() {
     companion object {
-        val liveDevices = ConcurrentHashMap<String, BluetoothDevice>()
+        private const val MAX_LIVE_DEVICES = 200
+        private val liveDevices = LinkedHashMap<String, BluetoothDevice>(16, 0.75f, true)
+        private val liveDevicesLock = Any()
 
         const val ACTION_STOP_SCAN = "ai.venice.btsteal.action.STOP_SCAN"
         const val ACTION_SCAN_STOPPED = "ai.venice.btsteal.action.SCAN_STOPPED"
@@ -59,8 +61,29 @@ class ScanService : LifecycleService() {
             context.startService(Intent(context, ScanService::class.java).setAction(ACTION_STOP_SCAN))
         }
 
-        fun deviceFor(mac: String): BluetoothDevice? =
+        fun deviceFor(mac: String): BluetoothDevice? = synchronized(liveDevicesLock) {
             liveDevices[mac.uppercase()]
+        }
+
+        fun liveDeviceMacs(): Set<String> = synchronized(liveDevicesLock) {
+            liveDevices.keys.toSet()
+        }
+
+        private fun rememberDevice(device: BluetoothDevice) {
+            val address = device.address?.uppercase() ?: return
+            synchronized(liveDevicesLock) {
+                liveDevices[address] = device
+                while (liveDevices.size > MAX_LIVE_DEVICES) {
+                    val oldest = liveDevices.entries.iterator()
+                    oldest.next()
+                    oldest.remove()
+                }
+            }
+        }
+
+        private fun clearLiveDevices() = synchronized(liveDevicesLock) {
+            liveDevices.clear()
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -72,7 +95,7 @@ class ScanService : LifecycleService() {
     private val leCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
-            device.address?.let { liveDevices[it.uppercase()] = device }
+            rememberDevice(device)
             val name = result.scanRecord?.deviceName ?: device.name
             val uuids = result.scanRecord?.serviceUuids
                 ?.map { it.uuid.toString().lowercase() }
@@ -130,6 +153,7 @@ class ScanService : LifecycleService() {
 
     private fun startScanning() {
         if (scannerRunning) return
+        clearLiveDevices()
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = manager.adapter
         if (adapter == null) return
@@ -138,7 +162,7 @@ class ScanService : LifecycleService() {
                 override fun onReceive(ctx: Context, intent: Intent) {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                         ?: return
-                    liveDevices[device.address.uppercase()] = device
+                    rememberDevice(device)
                 }
             }
             classicReceiver = receiver
@@ -171,7 +195,6 @@ class ScanService : LifecycleService() {
 
     private fun stopScanning() {
         handler.removeCallbacks(stopScanRunnable)
-        liveDevices.clear()
         if (scannerRunning) {
             try {
                 val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter

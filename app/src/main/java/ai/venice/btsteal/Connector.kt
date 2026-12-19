@@ -118,8 +118,20 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
         takeBusy = true
-        log("TAKE: ${device.address}")
-        takeVisibleMacs = ScanService.liveDevices.keys.map { it.uppercase() }.toSet()
+        var target = device
+        if (target.type == BluetoothDevice.DEVICE_TYPE_UNKNOWN &&
+            target.bondState != BluetoothDevice.BOND_BONDED
+        ) {
+            log("TAKE: unknown type, waiting 500 ms for cache")
+            try {
+                Thread.sleep(500)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            target = ScanService.deviceFor(target.address) ?: target
+        }
+        log("TAKE: ${target.address}")
+        takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
         adapter?.cancelDiscovery()
         ScanService.stop(context)
         closeGatt()
@@ -127,24 +139,24 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         takeLinkFailed = false
         takeGattRetrying = false
 
-        if (device.bondState == BluetoothDevice.BOND_BONDED) {
+        if (target.bondState == BluetoothDevice.BOND_BONDED) {
             log("TAKE: already bonded")
-            takeViaA2dp(device, device.name ?: "Unknown speaker")
+            takeViaA2dp(target, target.name ?: "Unknown speaker")
             return
         }
 
-        if (device.type == BluetoothDevice.DEVICE_TYPE_DUAL) {
+        if (target.type == BluetoothDevice.DEVICE_TYPE_DUAL) {
             log("TAKE: dual-mode, classic path")
             try {
-                if (!device.createBond()) log("TAKE: bond request returned false")
+                if (!target.createBond()) log("TAKE: bond request returned false")
             } catch (e: Exception) {
                 log("TAKE: bond request failed ${e.javaClass.simpleName}")
             }
-            takeViaA2dp(device, device.name ?: "Unknown speaker")
+            takeViaA2dp(target, target.name ?: "Unknown speaker")
             return
         }
 
-        startTakeGatt(device, false)
+        startTakeGatt(target, false)
     }
 
     private fun startTakeGatt(device: BluetoothDevice, retrying: Boolean) {
@@ -214,9 +226,21 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             }
             val gattResult = if (retrying) {
                 log("TAKE: autoConnect retry")
-                device.connectGatt(context, true, callback, BluetoothDevice.TRANSPORT_LE)
+                device.connectGatt(
+                    context,
+                    true,
+                    callback,
+                    BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M_MASK
+                )
             } else {
-                device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+                device.connectGatt(
+                    context,
+                    false,
+                    callback,
+                    BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M_MASK
+                )
             }
             gatt = gattResult
             if (gattResult == null) {
