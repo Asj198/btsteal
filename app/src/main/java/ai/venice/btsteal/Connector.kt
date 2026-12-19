@@ -8,6 +8,9 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothProfile
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -17,6 +20,7 @@ import android.view.KeyEvent
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -42,6 +46,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var bondingPoll: Runnable? = null
     private var bondingRetryAt8: Runnable? = null
     private var bondingRetryAt16: Runnable? = null
+    private var pairingWatchdog: Runnable? = null
+    private var pairingVariantArrived = false
     private var takeVisibleMacs: Set<String> = emptySet()
     private val repo by lazy { DeviceRepo(context) }
     private val connectedMacs = ConcurrentHashMap<String, Long>()
@@ -292,6 +298,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             log("TAKE: bonded")
                             clearBondReceiver()
                             takeViaA2dp(changed, takeName)
+                        } else if (state == BluetoothDevice.BOND_BONDING) {
+                            postPairingNotification(changed)
+                            startPairingWatchdog(changed)
                         }
                     }
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
@@ -300,15 +309,16 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             BluetoothDevice.ERROR
                         )
                         val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
-                        log("TAKE: pairing variant=$variant")
+                        log("TAKE: pairing variant=$variant key=$key")
+                        cancelPairingWatchdog()
                         respondToPairingRequest(changed, variant, key, "TAKE")
                     }
                 }
             }
         }
-        val filter = IntentFilter().apply {
+        val filter = IntentFilter(BluetoothDevice.ACTION_PAIRING_REQUEST).apply {
+            priority = IntentFilter.SYSTEM_HIGH_PRIORITY
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-            addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
         }
         try {
             if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -428,6 +438,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     private fun clearBondReceiver() {
+        cancelPairingWatchdog()
         bondingTimeout?.let { handler.removeCallbacks(it) }
         bondingTimeout = null
         bondingPoll?.let { handler.removeCallbacks(it) }
@@ -443,6 +454,75 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             }
         }
         bondingReceiver = null
+    }
+
+    private fun startPairingWatchdog(device: BluetoothDevice) {
+        pairingWatchdog?.let { handler.removeCallbacks(it) }
+        pairingVariantArrived = false
+        pairingWatchdog = Runnable {
+            if (pairingVariantArrived) return@Runnable
+            pairingVariantArrived = true
+            pairingWatchdog = null
+            try {
+                log("TAKE: no pairing request, answering blind")
+                device.setPairingConfirmation(true)
+                cancelPairingUserInput(device)
+            } catch (e: Exception) {
+                log("TAKE: blind pairing response failed ${e.javaClass.simpleName}")
+            }
+        }
+        handler.postDelayed(pairingWatchdog!!, 6_000)
+    }
+
+    private fun cancelPairingWatchdog() {
+        pairingWatchdog?.let { handler.removeCallbacks(it) }
+        pairingWatchdog = null
+        pairingVariantArrived = true
+    }
+
+    private fun cancelPairingUserInput(device: BluetoothDevice) {
+        try {
+            device.javaClass
+                .getMethod("cancelPairingUserInput")
+                .invoke(device)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun postPairingNotification(device: BluetoothDevice) {
+        val name = device.name?.takeIf { it.isNotBlank() }
+            ?: takeName.takeIf { it.isNotBlank() }
+            ?: "Unknown speaker"
+        try {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        "btsteal_pairing",
+                        "Bluetooth pairing",
+                        NotificationManager.IMPORTANCE_HIGH
+                    )
+                )
+            }
+            val openIntent = Intent(context, MainActivity::class.java)
+            val openPending = PendingIntent.getActivity(
+                context,
+                101,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(context, "btsteal_pairing")
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentTitle("Pairing with $name")
+                .setContentText("Pairing with $name")
+                .setContentIntent(openPending)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(101, notification)
+        } catch (e: Exception) {
+            log("TAKE: pairing notification failed ${e.javaClass.simpleName}")
+        }
     }
 
     private fun takeViaA2dp(device: BluetoothDevice, name: String) {
@@ -766,6 +846,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     fun close() {
+        cancelPairingWatchdog()
         bondingReceiver?.let { context.unregisterReceiver(it) }
         bondingReceiver = null
         stateReceiver?.let {
@@ -802,21 +883,25 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             onBonded()
                         } else if (state == BluetoothDevice.BOND_NONE) {
                             log("Pairing: bond cleared")
+                        } else if (state == BluetoothDevice.BOND_BONDING) {
+                            postPairingNotification(changed)
+                            startPairingWatchdog(changed)
                         }
                     }
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
                         val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
                         val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
-                        log("Pairing: pairing variant=$variant")
+                        log("Pairing: pairing variant=$variant key=$key")
+                        cancelPairingWatchdog()
                         respondToPairingRequest(changed, variant, key, "Pairing")
                     }
                 }
             }
         }
         bondingReceiver = receiver
-        val filter = IntentFilter().apply {
+        val filter = IntentFilter(BluetoothDevice.ACTION_PAIRING_REQUEST).apply {
+            priority = IntentFilter.SYSTEM_HIGH_PRIORITY
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-            addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
         }
         try {
             if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -868,6 +953,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     private fun clearBond(receiver: BroadcastReceiver) {
+        cancelPairingWatchdog()
         if (bondingReceiver === receiver) {
             try {
                 context.unregisterReceiver(receiver)
