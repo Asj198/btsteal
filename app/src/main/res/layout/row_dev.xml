@@ -73,25 +73,11 @@
                 android:layout_weight="1" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/a2dpButton"
+                android:id="@+id/takeButton"
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
-                android:text="@string/a2dp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/hfpButton"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:text="@string/hfp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/bleButton"
-                style="@style/Widget.Material3.Button.TextButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
-                android:text="@string/ble" />
+                android:text="@string/take" />
         </LinearLayout>
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

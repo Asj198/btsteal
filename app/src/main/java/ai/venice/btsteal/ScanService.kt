@@ -11,10 +11,8 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -31,14 +29,25 @@ class ScanService : LifecycleService() {
         const val EXTRA_RSSI = "rssi"
         const val EXTRA_TRANSPORT = "transport"
         const val EXTRA_BONDED = "bonded"
+        const val EXTRA_SHOW_ALL = "show_all"
+        const val ACTION_UPDATE_FILTER = "ai.venice.btsteal.action.UPDATE_FILTER"
 
-        fun start(context: Context) {
+        fun start(context: Context, showAll: Boolean = false) {
             val intent = Intent(context, ScanService::class.java)
+                .putExtra(EXTRA_SHOW_ALL, showAll)
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
+        }
+
+        fun setShowAll(context: Context, showAll: Boolean) {
+            context.startService(
+                Intent(context, ScanService::class.java)
+                    .setAction(ACTION_UPDATE_FILTER)
+                    .putExtra(EXTRA_SHOW_ALL, showAll)
+            )
         }
 
         fun stop(context: Context) {
@@ -48,22 +57,20 @@ class ScanService : LifecycleService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var scannerRunning = false
-    private var classicRunning = false
+    private var showAllDevices = false
     private val repo by lazy { DeviceRepo(this) }
-
-    private val classicReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != BluetoothDevice.ACTION_FOUND) return
-            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-            val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
-            publish(device.address, device.name ?: "Unknown speaker", rssi, "BR/EDR", device.bondState)
-        }
-    }
 
     private val leCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
             val name = result.scanRecord?.deviceName ?: device.name
+            val uuids = result.scanRecord?.serviceUuids
+                ?.map { it.uuid.toString().lowercase() }
+                .orEmpty()
+            val advertisesSpeaker = uuids.any { uuid ->
+                uuid.startsWith("0000110b") || uuid.startsWith("00001108")
+            }
+            if (!showAllDevices && !advertisesSpeaker && device.bondState != BluetoothDevice.BOND_BONDED) return
             val transport = when (device.type) {
                 BluetoothDevice.DEVICE_TYPE_LE -> "LE-only"
                 BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
@@ -87,6 +94,10 @@ class ScanService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_UPDATE_FILTER) {
+            showAllDevices = intent.getBooleanExtra(EXTRA_SHOW_ALL, false)
+            return START_STICKY
+        }
         if (intent?.action == ACTION_STOP_SCAN) {
             stopScanning()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -94,6 +105,7 @@ class ScanService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
+        showAllDevices = intent?.getBooleanExtra(EXTRA_SHOW_ALL, false) ?: showAllDevices
         startForeground(1001, notification())
         startScanning()
         return START_STICKY
@@ -105,7 +117,7 @@ class ScanService : LifecycleService() {
     }
 
     private fun startScanning() {
-        if (scannerRunning || classicRunning) return
+        if (scannerRunning) return
         val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = manager.adapter
         if (adapter == null) return
@@ -117,13 +129,6 @@ class ScanService : LifecycleService() {
             scannerRunning = true
         } catch (_: SecurityException) {
             scannerRunning = false
-        }
-        try {
-            registerReceiver(classicReceiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
-            adapter.startDiscovery()
-            classicRunning = true
-        } catch (_: SecurityException) {
-            classicRunning = false
         }
         handler.postDelayed(stopScanRunnable, 60_000)
     }
@@ -138,19 +143,7 @@ class ScanService : LifecycleService() {
             }
             scannerRunning = false
         }
-        if (classicRunning) {
-            try {
-                unregisterReceiver(classicReceiver)
-                getSystemBluetoothManager().cancelDiscovery()
-            } catch (_: SecurityException) {
-            } catch (_: IllegalArgumentException) {
-            }
-            classicRunning = false
-        }
     }
-
-    private fun getSystemBluetoothManager(): BluetoothAdapter =
-        (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
     private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int) {
         val bonded = bondState == BluetoothDevice.BOND_BONDED

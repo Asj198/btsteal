@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var scanRunning = false
     private var debouncePending = false
+    private var showAllDevices = false
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == 4242) updateShizukuStatus(grantResult == PackageManager.PERMISSION_GRANTED)
@@ -126,9 +127,11 @@ class MainActivity : AppCompatActivity() {
 
         adapter = DevAdapter(
             this,
-            onA2dp = { entry -> connectByMac(entry.mac, a2dp = true) },
-            onHfp = { entry -> connectByMac(entry.mac, hfp = true) },
-            onBle = { entry -> connector.connectGatt(entry.mac) },
+            onTake = { entry ->
+                val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                    ?.getRemoteDevice(entry.mac)
+                if (device != null) connector.take(device)
+            },
             onLongPress = { entry -> showDeviceSheet(entry) }
         )
         findViewById<RecyclerView>(R.id.deviceList).apply {
@@ -232,7 +235,7 @@ class MainActivity : AppCompatActivity() {
         scanRunning = true
         scanButton.text = getString(R.string.scan_stop)
         emptyState.visibility = View.VISIBLE
-        ScanService.start(this)
+        ScanService.start(this, showAllDevices)
         log("Scanning started")
     }
 
@@ -258,11 +261,13 @@ class MainActivity : AppCompatActivity() {
         visible.forEach { (mac, entry) ->
             merged[mac] = entry
         }
-        val sorted = merged.values.sortedWith(
-            compareByDescending<DeviceEntry> { it.bonded }
-                .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }
-                .thenByDescending { it.lastSeen }
-        )
+        val sorted = merged.values
+            .filter { showAllDevices || it.bonded || it.currentlyVisible }
+            .sortedWith(
+                compareByDescending<DeviceEntry> { it.bonded }
+                    .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }
+                    .thenByDescending { it.lastSeen }
+            )
         adapter.submit(sorted)
         emptyState.visibility = if (sorted.isEmpty()) View.VISIBLE else View.GONE
     }
@@ -297,11 +302,6 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
-        action("Steal audio") {
-            val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                ?.getRemoteDevice(entry.mac)
-            if (device != null) connector.steal(device)
-        }
         action("Copy MAC") {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Bluetooth MAC", entry.mac))
@@ -311,14 +311,6 @@ class MainActivity : AppCompatActivity() {
             repo.forget(entry.mac)
             visible.remove(entry.mac.uppercase())
             updateUi()
-        }
-        action("Force-pair") {
-            val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                ?.getRemoteDevice(entry.mac)
-            if (device?.bondState != BluetoothDevice.BOND_BONDED) {
-                device?.createBond()
-            }
-            log("Force-pair requested for ${entry.mac}")
         }
         dialog.setContentView(sheet)
         dialog.show()
@@ -330,6 +322,10 @@ class MainActivity : AppCompatActivity() {
         popup.menu.add("Steal best bonded")
         popup.menu.add("Refresh Bluetooth cache")
         popup.menu.add("Clear log")
+        popup.menu.add("Show all devices").apply {
+            isCheckable = true
+            isChecked = showAllDevices
+        }
         popup.setOnMenuItemClickListener { item: MenuItem ->
             when (item.title) {
                 "Shizuku permission" -> Shell.requestPermission(4242)
@@ -338,6 +334,12 @@ class MainActivity : AppCompatActivity() {
                 "Clear log" -> {
                     logLines.clear()
                     logPane.text = ""
+                }
+                "Show all devices" -> {
+                    showAllDevices = !showAllDevices
+                    item.isChecked = showAllDevices
+                    ScanService.setShowAll(this, showAllDevices)
+                    log("Scanning filter: ${if (showAllDevices) "show all devices" else "speakers only"}")
                 }
             }
             true
@@ -356,7 +358,7 @@ class MainActivity : AppCompatActivity() {
         }
         val device = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
             ?.getRemoteDevice(target.mac)
-        if (device != null) connector.steal(device)
+        if (device != null) connector.take(device)
     }
 
     private fun mergeCacheAddresses() {
