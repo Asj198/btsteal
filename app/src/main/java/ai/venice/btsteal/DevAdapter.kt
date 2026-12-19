@@ -36,7 +36,11 @@ class DevAdapter(
         holder.name.text = entry.name
         holder.mac.text = entry.mac
         holder.rssi.text = if (entry.currentlyVisible) "${entry.rssi} dBm" else lastSeenText(entry.lastSeen)
-        holder.transport.text = BluetoothCoD.minorLabel(entry.cod) ?: entry.transport
+        holder.transport.text = if (entry.cod == null) {
+            entry.transport
+        } else {
+            BluetoothCoD.minorLabel(entry.cod) ?: entry.transport
+        }
         holder.bond.text = if (entry.bonded) "bonded" else "not bonded"
         holder.bars.progress = rssiBars(entry.rssi)
         holder.itemView.alpha = if (entry.currentlyVisible) 1f else 0.55f

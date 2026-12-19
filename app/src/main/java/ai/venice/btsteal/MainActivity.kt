@@ -285,7 +285,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val sorted = merged.values
-            .filter { showAllDevices || BluetoothCoD.isAudioVideo(it.cod) }
+            .filter { showAllDevices ||
+                it.transport.equals("BR/EDR", ignoreCase = true) ||
+                BluetoothCoD.isAudioVideo(it.cod)
+            }
             .sortedWith(
                 compareByDescending<DeviceEntry> { it.bonded }
                     .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }

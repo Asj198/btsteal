@@ -93,6 +93,24 @@ class ScanService : LifecycleService() {
     private var showAllDevices = false
     private val repo by lazy { DeviceRepo(this) }
     private var classicReceiver: BroadcastReceiver? = null
+    private val classicDiscoveryRunnable = object : Runnable {
+        override fun run() {
+            val manager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
+            val adapter = manager.adapter ?: return
+            try {
+                adapter.cancelDiscovery()
+                val started = adapter.startDiscovery()
+                if (started) {
+                    android.util.Log.d("BtSteal", "SCAN: discovery started")
+                } else {
+                    android.util.Log.d("BtSteal", "SCAN: discovery start returned false")
+                }
+            } catch (e: Exception) {
+                android.util.Log.d("BtSteal", "SCAN: discovery start returned false")
+            }
+            if (scannerRunning) handler.postDelayed(this, 12_000)
+        }
+    }
 
     private val leCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -161,13 +179,16 @@ class ScanService : LifecycleService() {
                 override fun onReceive(ctx: Context, intent: Intent) {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                         ?: return
+                    val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
+                    android.util.Log.d("BtSteal", "SCAN: found classic ${device.address} $rssi")
                     rememberDevice(device)
                     val cod = device.bluetoothClass?.deviceClass
-                    if (!showAllDevices && !BluetoothCoD.isAudioVideo(cod)) return
+                    // Classic discovery is authoritative for BR/EDR devices. Do not let
+                    // an absent or unrelated advertising CoD hide it.
                     publish(
                         device.address,
                         device.name ?: "Unknown speaker",
-                        -127,
+                        rssi,
                         "BR/EDR",
                         device.bondState,
                         cod
@@ -180,13 +201,15 @@ class ScanService : LifecycleService() {
                     registerReceiver(
                         receiver,
                         IntentFilter(BluetoothDevice.ACTION_FOUND),
-                        Context.RECEIVER_NOT_EXPORTED
+                        Context.RECEIVER_EXPORTED
                     )
                 } else {
                     registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
                 }
-            } catch (_: Exception) {
+                android.util.Log.d("BtSteal", "SCAN: classic receiver registered")
+            } catch (e: Exception) {
                 classicReceiver = null
+                android.util.Log.d("BtSteal", "SCAN: classic register failed ${e.message}")
             }
         }
         try {
@@ -194,9 +217,16 @@ class ScanService : LifecycleService() {
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
             adapter.bluetoothLeScanner?.startScan(emptyList<ScanFilter>(), settings, leCallback)
-            adapter.startDiscovery()
+            val classicStarted = adapter.startDiscovery()
+            if (classicStarted) {
+                android.util.Log.d("BtSteal", "SCAN: discovery started")
+            } else {
+                android.util.Log.d("BtSteal", "SCAN: discovery start returned false")
+            }
             scannerRunning = true
-        } catch (_: SecurityException) {
+            handler.postDelayed(classicDiscoveryRunnable, 12_000)
+        } catch (e: Exception) {
+            android.util.Log.d("BtSteal", "SCAN: discovery start returned false")
             scannerRunning = false
         }
         handler.postDelayed(stopScanRunnable, 60_000)
@@ -204,6 +234,7 @@ class ScanService : LifecycleService() {
 
     private fun stopScanning() {
         handler.removeCallbacks(stopScanRunnable)
+        handler.removeCallbacks(classicDiscoveryRunnable)
         if (scannerRunning) {
             try {
                 val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter

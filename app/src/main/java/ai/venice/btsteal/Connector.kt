@@ -132,7 +132,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
         log("TAKE: ${target.address}")
         takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
-        adapter?.cancelDiscovery()
+        if (target.type != BluetoothDevice.DEVICE_TYPE_CLASSIC) {
+            adapter?.cancelDiscovery()
+        }
         ScanService.stop(context)
         closeGatt()
         takeLinkConnected = false

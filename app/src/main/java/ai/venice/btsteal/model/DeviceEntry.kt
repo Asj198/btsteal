@@ -15,7 +15,7 @@ object BluetoothCoD {
     const val MAJOR_AUDIO_VIDEO = 0x0400
 
     fun isAudioVideo(cod: Int?): Boolean =
-        cod != null && (cod and 0x1F00) == MAJOR_AUDIO_VIDEO
+        cod == null || (cod and 0x1F00) == MAJOR_AUDIO_VIDEO
 
     fun fromAdvertisingBytes(bytes: ByteArray?): Int? {
         if (bytes == null) return null
