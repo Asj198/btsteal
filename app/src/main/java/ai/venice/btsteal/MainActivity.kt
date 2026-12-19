@@ -75,8 +75,10 @@ class MainActivity : AppCompatActivity() {
                 lastSeen = System.currentTimeMillis(),
                 cod = intent.getIntExtra(ScanService.EXTRA_COD, -1).takeIf { it >= 0 }
             )
+            val previous = visible[mac.uppercase()]
+            val rssiMoved = previous == null || kotlin.math.abs(previous.rssi - entry.rssi) > 5
             visible[mac.uppercase()] = entry
-            repo.persist(entry)
+            if (rssiMoved) repo.persist(entry)
             scheduleUiUpdate()
         }
     }

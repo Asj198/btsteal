@@ -92,6 +92,7 @@ class ScanService : LifecycleService() {
     private var scannerRunning = false
     private var showAllDevices = false
     private val repo by lazy { DeviceRepo(this) }
+    private val publishedRssi = java.util.LinkedHashMap<String, Int>()
     private var classicReceiver: BroadcastReceiver? = null
     private val classicDiscoveryRunnable = object : Runnable {
         override fun run() {
@@ -255,6 +256,10 @@ class ScanService : LifecycleService() {
 
     private fun publish(mac: String, name: String, rssi: Int, transport: String, bondState: Int, cod: Int?) {
         val bonded = bondState == BluetoothDevice.BOND_BONDED
+        val key = mac.uppercase()
+        val previousRssi = publishedRssi[key]
+        val rssiMoved = previousRssi == null || kotlin.math.abs(previousRssi - rssi) > 5
+        publishedRssi[key] = rssi
         val entry = ai.venice.btsteal.model.DeviceEntry(
             mac = mac,
             name = name,
@@ -265,7 +270,7 @@ class ScanService : LifecycleService() {
             lastSeen = System.currentTimeMillis(),
             cod = cod
         )
-        repo.persist(entry)
+        if (rssiMoved) repo.persist(entry)
         sendBroadcast(Intent(ACTION_DEVICE).apply {
             setPackage(packageName)
             putExtra(EXTRA_MAC, mac)

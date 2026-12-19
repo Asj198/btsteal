@@ -13,6 +13,7 @@ class DeviceRepo(context: Context) {
         val json = JSONObject()
             .put("name", entry.name)
             .put("mac", entry.mac)
+            .put("rssi", entry.rssi)
             .put("lastSeen", entry.lastSeen)
             .put("bonded", entry.bonded)
             .put("transport", entry.transport)
@@ -28,8 +29,14 @@ class DeviceRepo(context: Context) {
                 DeviceEntry(
                     mac = mac,
                     name = json.optString("name", mac),
-                    rssi = -127,
-                    transport = json.optString("transport", "cache"),
+                    rssi = json.optInt("rssi", -127),
+                    transport = json.optString("transport", "cache")
+                        .let { transport ->
+                            when (transport.uppercase()) {
+                                "LE", "BLE", "LE-ONLY", "LE_ONLY" -> "LE-ONLY"
+                                else -> transport
+                            }
+                        },
                     bonded = json.optBoolean("bonded", false),
                     currentlyVisible = false,
                     lastSeen = json.optLong("lastSeen", 0L),
