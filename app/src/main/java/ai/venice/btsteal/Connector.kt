@@ -175,6 +175,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     else -> "unknown"
                 }
                 log("TAKE: transport=$transportLabel type=${device.type}")
+                log("TAKE: gatt skipped=no")
                 var target = device
                 if (initialCachedTwin != null) {
                     val cachedAddress = initialCachedTwin.first
@@ -216,23 +217,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     return@take
                 }
 
-                val cameFromScan = ScanService.deviceFor(target.address) === target
-                if (!cameFromScan) {
-                    log("TAKE: scanInstance=false")
-                    ScanService.rescanFor(target.address) { scanDevice ->
-                        val resolved = scanDevice
-                        if (resolved == null) {
-                            log("TAKE: no scan instance for LE address")
-                            val remote = adapter?.getRemoteDevice(target.address) ?: target
-                            beginLeTake(remote)
-                        } else {
-                            log("TAKE: scanInstance=true")
-                            beginLeTake(resolved)
-                        }
-                    }
-                } else {
-                    beginLeTake(target)
-                }
+                beginLeTake(target)
             } catch (e: Throwable) {
                 log("TAKE: crash ${e.message}")
                 takeBusy = false
@@ -249,7 +234,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         takeLinkFailed = false
         takeGattRetrying = false
         takeStatus62RetryUsed = false
-        startTakeGatt(device, false)
+        ScanService.rescanFor(device.address) { scanDevice ->
+            val resolved = scanDevice
+                ?: adapter?.getRemoteDevice(device.address)
+                ?: device
+            log("TAKE: rescan hit=${scanDevice != null}")
+            startTakeGatt(resolved, false)
+        }
     }
 
     private fun startClassicBondPath(device: BluetoothDevice) {
@@ -271,18 +262,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         } catch (_: Exception) {
             null
         }
-        if (addressType == null) {
-            log("TAKE: address type unresolved")
-            startClassicBondPath(device)
-            return
-        }
-        if (addressType == 0xFFFF) {
-            log("TAKE: addressType=$addressType")
-            log("TAKE: address type unresolved")
-            startClassicBondPath(device)
-            return
-        }
-        log("TAKE: addressType=$addressType")
+        log("TAKE: addressType=${addressType ?: "unresolved"}")
         adapter?.cancelDiscovery()
         closeGatt()
         handler.postDelayed({
@@ -296,18 +276,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         } catch (_: Exception) {
             null
         }
-        if (addressType == null) {
-            log("TAKE: address type unresolved")
-            startClassicBondPath(device)
-            return
-        }
-        if (addressType == 0xFFFF) {
-            log("TAKE: addressType=$addressType")
-            log("TAKE: address type unresolved")
-            startClassicBondPath(device)
-            return
-        }
-        log("TAKE: addressType=$addressType")
+        log("TAKE: addressType=${addressType ?: "unresolved"}")
         registerBondReceiver(device)
         try {
             val callback = object : BluetoothGattCallback() {
@@ -411,6 +380,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             gatt = gattResult
             if (gattResult == null) {
                 log("TAKE: connectGatt returned null")
+                failLeLink(device)
+                return
             }
             log("TAKE: connectGatt requested")
             takeLinkTimeout?.let { handler.removeCallbacks(it) }
@@ -872,7 +843,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         clearBondReceiver()
         log("TAKE: LE link failed")
         if (takeGattRetrying) {
-            sweepCacheAndFinish(device)
+            log("TAKE: classic fallback after two GATT attempts")
+            startClassicBondPath(device)
         } else {
             resetRadioAndRetryGatt(device)
         }

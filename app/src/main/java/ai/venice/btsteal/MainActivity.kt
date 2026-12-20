@@ -116,64 +116,70 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
+        try {
+            setContentView(R.layout.activity_main)
 
-        repo = DeviceRepo(this)
-        logPane = findViewById(R.id.logPane)
-        emptyState = findViewById(R.id.emptyState)
-        scanButton = findViewById(R.id.scanButton)
-        shizukuChip = findViewById(R.id.shizukuChip)
-        manualMac = findViewById(R.id.manualMac)
-        connector = Connector(this, ::log)
+            repo = DeviceRepo(this)
+            logPane = findViewById(R.id.logPane)
+            emptyState = findViewById(R.id.emptyState)
+            scanButton = findViewById(R.id.scanButton)
+            shizukuChip = findViewById(R.id.shizukuChip)
+            manualMac = findViewById(R.id.manualMac)
+            connector = Connector(this, ::log)
 
-        logPane.movementMethod = ScrollingMovementMethod()
-        logPane.setOnClickListener { copyLog() }
-        logPane.setOnLongClickListener {
-            logLines.clear()
-            logPane.text = ""
-            true
-        }
-
-        adapter = DevAdapter(
-            this,
-            onTake = { entry ->
-                val scannedDevice = ScanService.deviceFor(entry.mac)
-                val device = scannedDevice
-                    ?: (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                        ?.getRemoteDevice(entry.mac)
-                if (device != null) connector.take(device)
-            },
-            onLongPress = { entry -> showDeviceSheet(entry) }
-        )
-        findViewById<RecyclerView>(R.id.deviceList).apply {
-            layoutManager = LinearLayoutManager(this@MainActivity)
-            this.adapter = this@MainActivity.adapter
-        }
-
-        manualMac.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, repo.macs()))
-        findViewById<Button>(R.id.connectMacButton).setOnClickListener {
-            val mac = manualMac.text.toString().trim().uppercase()
-            if (!BluetoothAdapter.checkBluetoothAddress(mac)) {
-                Toast.makeText(this, "Invalid Bluetooth MAC address", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+            logPane.movementMethod = ScrollingMovementMethod()
+            logPane.setOnClickListener { copyLog() }
+            logPane.setOnLongClickListener {
+                logLines.clear()
+                logPane.text = ""
+                true
             }
-            connectByMac(mac, a2dp = true)
-        }
 
-        scanButton.setOnClickListener {
-            if (scanRunning) stopScan() else startScan()
-        }
-        findViewById<Button>(R.id.resetButton).setOnClickListener { resetBluetooth() }
-        findViewById<Button>(R.id.overflowButton).setOnClickListener { showOverflow(it) }
+            adapter = DevAdapter(
+                this,
+                onTake = { entry ->
+                    val scannedDevice = ScanService.deviceFor(entry.mac)
+                    val device = scannedDevice
+                        ?: (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                            ?.getRemoteDevice(entry.mac)
+                    if (device != null) connector.take(device)
+                },
+                onLongPress = { entry -> showDeviceSheet(entry) }
+            )
+            findViewById<RecyclerView>(R.id.deviceList).apply {
+                layoutManager = LinearLayoutManager(this@MainActivity)
+                this.adapter = this@MainActivity.adapter
+            }
 
-        Shell.addListener(permissionListener)
-        updateShizukuStatus()
-        registerReceivers()
-        requestRuntimePermissions()
-        mergeCacheAddresses()
-        updateUi()
-        enumerateBluetoothShell()
-        log("BtSteal ready")
+            manualMac.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, repo.macs()))
+            findViewById<Button>(R.id.connectMacButton).setOnClickListener {
+                val mac = manualMac.text.toString().trim().uppercase()
+                if (!BluetoothAdapter.checkBluetoothAddress(mac)) {
+                    Toast.makeText(this, "Invalid Bluetooth MAC address", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                connectByMac(mac, a2dp = true)
+            }
+
+            scanButton.setOnClickListener {
+                if (scanRunning) stopScan() else startScan()
+            }
+            findViewById<Button>(R.id.resetButton).setOnClickListener { resetBluetooth() }
+            findViewById<Button>(R.id.overflowButton).setOnClickListener { showOverflow(it) }
+
+            Shell.addListener(permissionListener)
+            updateShizukuStatus()
+            registerReceivers()
+            requestRuntimePermissions()
+            mergeCacheAddresses()
+            updateUi()
+            enumerateBluetoothShell()
+            log("BtSteal ready")
+        } catch (e: Throwable) {
+            val message = "STARTUP: ${e.javaClass.simpleName}: ${e.message}"
+            android.util.Log.e("BtSteal", message, e)
+            if (::logPane.isInitialized) log(message)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -208,7 +214,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun enumerateBluetoothShell() {
-        if (!Shell.checkPermission()) return
+        try {
+            if (!Shell.checkPermission()) return
+        } catch (e: Throwable) {
+            val message = "SHELL: failed ${e.javaClass.simpleName}: ${e.message}"
+            mainHandler.post { log(message) }
+            return
+        }
         Thread {
             val commands = listOf(
                 "cmd bluetooth_manager",
@@ -216,8 +228,18 @@ class MainActivity : AppCompatActivity() {
                 "pm list permissions -g -f | grep BLUETOOTH_PRIVILEGED"
             )
             commands.forEach { command ->
-                val output = Shell.run(command)
-                log("SHELL: $output")
+                try {
+                    val output = Shell.run(command)
+                    val loggedOutput = if (command.startsWith("pm list permissions")) {
+                        output.lineSequence().take(40).joinToString("\n")
+                    } else {
+                        output
+                    }
+                    mainHandler.post { log("SHELL: $loggedOutput") }
+                } catch (e: Throwable) {
+                    val message = "SHELL: failed ${e.javaClass.simpleName}: ${e.message}"
+                    mainHandler.post { log(message) }
+                }
             }
         }.start()
     }
@@ -449,35 +471,46 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mergeCacheAddresses() {
-        if (!Shell.checkPermission()) {
-            log("Shizuku unavailable; cache not refreshed")
-            updateShizukuStatus(false)
+        try {
+            if (!Shell.checkPermission()) {
+                log("Shizuku unavailable; cache not refreshed")
+                updateShizukuStatus(false)
+                return
+            }
+        } catch (e: Throwable) {
+            val message = "SHELL: failed ${e.javaClass.simpleName}: ${e.message}"
+            mainHandler.post { log(message) }
             return
         }
         Thread {
-            val output = Shell.run("dumpsys bluetooth_manager")
-            val addresses = Connector.parseCacheAddresses(output)
-            mainHandler.post {
-                addresses.forEach { (mac, cachedName) ->
-                    val key = mac.uppercase()
-                    val existing = visible[key] ?: repo.all().firstOrNull { it.mac.equals(mac, true) }
-                    val entry = existing ?: DeviceEntry(mac = mac, name = "Cached speaker", transport = "cache")
-                    if (existing == null) {
-                        entry.transport = "cache"
-                        entry.currentlyVisible = false
+            try {
+                val output = Shell.run("dumpsys bluetooth_manager")
+                val addresses = Connector.parseCacheAddresses(output)
+                mainHandler.post {
+                    addresses.forEach { (mac, cachedName) ->
+                        val key = mac.uppercase()
+                        val existing = visible[key] ?: repo.all().firstOrNull { it.mac.equals(mac, true) }
+                        val entry = existing ?: DeviceEntry(mac = mac, name = "Cached speaker", transport = "cache")
+                        if (existing == null) {
+                            entry.transport = "cache"
+                            entry.currentlyVisible = false
+                        }
+                        if (cachedName.isNotBlank() &&
+                            (entry.name.isBlank() ||
+                                entry.name.equals("Unknown speaker", ignoreCase = true) ||
+                                entry.name.equals("Cached speaker", ignoreCase = true))
+                        ) {
+                            entry.name = cachedName
+                        }
+                        repo.persist(entry)
+                        visible[key] = entry
                     }
-                    if (cachedName.isNotBlank() &&
-                        (entry.name.isBlank() ||
-                            entry.name.equals("Unknown speaker", ignoreCase = true) ||
-                            entry.name.equals("Cached speaker", ignoreCase = true))
-                    ) {
-                        entry.name = cachedName
-                    }
-                    repo.persist(entry)
-                    visible[key] = entry
+                    scheduleUiUpdate()
+                    log("Bluetooth cache: ${addresses.size} address(es)")
                 }
-                scheduleUiUpdate()
-                log("Bluetooth cache: ${addresses.size} address(es)")
+            } catch (e: Throwable) {
+                val message = "SHELL: failed ${e.javaClass.simpleName}: ${e.message}"
+                mainHandler.post { log(message) }
             }
         }.start()
     }
@@ -504,17 +537,25 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun updateShizukuStatus(granted: Boolean = Shell.checkPermission()) {
-        shizukuChip.text = if (granted) "Shizuku: granted" else {
-            if (Shell.pingBinder()) "Shizuku: denied" else "Shizuku: off"
+    private fun updateShizukuStatus(granted: Boolean? = null) {
+        try {
+            val resolved = granted ?: Shell.checkPermission()
+            shizukuChip.text = if (resolved) "Shizuku: granted" else {
+                if (Shell.pingBinder()) "Shizuku: denied" else "Shizuku: off"
+            }
+            if (resolved) log("Shizuku: granted")
+        } catch (e: Throwable) {
+            val message = "STARTUP: ${e.javaClass.simpleName}: ${e.message}"
+            android.util.Log.e("BtSteal", message, e)
+            if (::logPane.isInitialized) log(message)
         }
-        if (granted) log("Shizuku: granted")
     }
 
     private fun log(message: String) {
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val line = "$stamp $message"
         mainHandler.post {
+            if (!::logPane.isInitialized) return@post
             logLines += line
             while (logLines.size > 300) logLines.removeAt(0)
             logPane.text = logLines.joinToString("\n")

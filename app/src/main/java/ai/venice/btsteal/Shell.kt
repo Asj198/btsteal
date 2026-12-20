@@ -25,12 +25,14 @@ object Shell {
     fun run(command: String): String {
         if (!checkPermission()) return "Shizuku permission unavailable"
         val process = try {
-            newProcessMethod.invoke(
+            val invoked = newProcessMethod.invoke(
                 null,
                 arrayOf("sh", "-c", "{ $command; } 2>&1"),
                 null,
                 null
-            ) as Process
+            )
+            if (invoked == null) return "null process"
+            invoked as Process
         } catch (e: Exception) {
             return "spawn failed: ${e.javaClass.simpleName}"
         }
