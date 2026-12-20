@@ -54,11 +54,16 @@ class MainActivity : AppCompatActivity() {
     private val logLines = mutableListOf<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var scanRunning = false
+    private var pendingScanStart = false
     private var debouncePending = false
     private var showAllDevices = false
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == 4242) updateShizukuStatus(grantResult == PackageManager.PERMISSION_GRANTED)
+        if (requestCode == 4242) {
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            updateShizukuStatus(granted)
+            if (granted) enumerateBluetoothShell()
+        }
     }
 
     private val serviceReceiver = object : BroadcastReceiver() {
@@ -167,7 +172,54 @@ class MainActivity : AppCompatActivity() {
         requestRuntimePermissions()
         mergeCacheAddresses()
         updateUi()
+        enumerateBluetoothShell()
         log("BtSteal ready")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra("take_notification_tapped", false)) {
+            log("TAKE: notification tapped")
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 4241) {
+            val scanGranted = Build.VERSION.SDK_INT < 31 ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
+                PackageManager.PERMISSION_GRANTED
+            val connectGranted = Build.VERSION.SDK_INT < 31 ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+            if (scanGranted && connectGranted && pendingScanStart) {
+                pendingScanStart = false
+                scanRunning = true
+                scanButton.text = getString(R.string.scan_stop)
+                emptyState.visibility = View.VISIBLE
+                ScanService.start(this, showAllDevices)
+                log("Scanning started")
+            }
+        }
+    }
+
+    private fun enumerateBluetoothShell() {
+        if (!Shell.checkPermission()) return
+        Thread {
+            val commands = listOf(
+                "cmd bluetooth_manager",
+                "cmd bluetooth_manager help",
+                "pm list permissions -g -f | grep BLUETOOTH_PRIVILEGED"
+            )
+            commands.forEach { command ->
+                val output = Shell.run(command)
+                log("SHELL: $output")
+            }
+        }.start()
     }
 
     override fun onDestroy() {
@@ -237,7 +289,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startScan() {
-        requestRuntimePermissions()
+        val scanGranted = Build.VERSION.SDK_INT < 31 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED
+        val connectGranted = Build.VERSION.SDK_INT < 31 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!scanGranted || !connectGranted) {
+            pendingScanStart = true
+            requestRuntimePermissions()
+            return
+        }
         scanRunning = true
         scanButton.text = getString(R.string.scan_stop)
         emptyState.visibility = View.VISIBLE
@@ -246,6 +308,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopScan() {
+        pendingScanStart = false
         scanRunning = false
         scanButton.text = getString(R.string.scan_start)
         ScanService.stop(this)
@@ -368,7 +431,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stealBest() {
-        val target = repo.all().filter { it.bonded }
+        val merged = linkedMapOf<String, DeviceEntry>()
+        repo.all().forEach { merged[it.mac.uppercase()] = it }
+        visible.forEach { (mac, entry) -> merged[mac] = entry }
+        val target = merged.values.filter { it.bonded }
             .sortedByDescending { if (it.currentlyVisible) it.rssi else -127 }
             .firstOrNull()
         if (target == null) {
@@ -393,8 +459,13 @@ class MainActivity : AppCompatActivity() {
             val addresses = Connector.parseCacheAddresses(output)
             mainHandler.post {
                 addresses.forEach { (mac, cachedName) ->
-                    val entry = visible[mac] ?: repo.all().firstOrNull { it.mac.equals(mac, true) }
-                        ?: DeviceEntry(mac = mac, name = "Cached speaker", transport = "cache")
+                    val key = mac.uppercase()
+                    val existing = visible[key] ?: repo.all().firstOrNull { it.mac.equals(mac, true) }
+                    val entry = existing ?: DeviceEntry(mac = mac, name = "Cached speaker", transport = "cache")
+                    if (existing == null) {
+                        entry.transport = "cache"
+                        entry.currentlyVisible = false
+                    }
                     if (cachedName.isNotBlank() &&
                         (entry.name.isBlank() ||
                             entry.name.equals("Unknown speaker", ignoreCase = true) ||
@@ -402,10 +473,8 @@ class MainActivity : AppCompatActivity() {
                     ) {
                         entry.name = cachedName
                     }
-                    entry.transport = "cache"
-                    entry.currentlyVisible = false
                     repo.persist(entry)
-                    visible[mac] = entry
+                    visible[key] = entry
                 }
                 scheduleUiUpdate()
                 log("Bluetooth cache: ${addresses.size} address(es)")

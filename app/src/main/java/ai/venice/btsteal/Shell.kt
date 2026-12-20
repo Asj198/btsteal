@@ -25,19 +25,19 @@ object Shell {
     fun run(command: String): String {
         if (!checkPermission()) return "Shizuku permission unavailable"
         val process = try {
-            newProcessMethod.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            newProcessMethod.invoke(
+                null,
+                arrayOf("sh", "-c", "{ $command; } 2>&1"),
+                null,
+                null
+            ) as Process
         } catch (e: Exception) {
             return "spawn failed: ${e.javaClass.simpleName}"
         }
-        val out = StringBuilder()
-        val err = StringBuilder()
+        val output = StringBuilder()
         val drain = Thread {
             try {
-                process.inputStream.bufferedReader().lineSequence().forEach { out.appendLine(it) }
-            } catch (_: Exception) {
-            }
-            try {
-                process.errorStream.bufferedReader().lineSequence().forEach { err.appendLine(it) }
+                process.inputStream.bufferedReader().lineSequence().forEach { output.appendLine(it) }
             } catch (_: Exception) {
             }
         }
@@ -51,12 +51,9 @@ object Shell {
         }
         if (!finished) {
             process.destroy()
-            return "timeout: $command\n$out"
+            return "timeout: $command\n$output"
         }
-        return listOf(out.toString(), err.toString())
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
-            .ifBlank { "exit=${process.exitValue()}" }
+        return output.toString().ifBlank { "exit=${process.exitValue()}" }
     }
 
     fun addListener(listener: Shizuku.OnRequestPermissionResultListener) =
