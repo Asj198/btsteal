@@ -26,8 +26,11 @@ import java.util.LinkedHashMap
 class ScanService : LifecycleService() {
     companion object {
         private const val MAX_LIVE_DEVICES = 200
+        private const val RESCAN_TIMEOUT_MS = 3_000L
         private val liveDevices = LinkedHashMap<String, BluetoothDevice>(16, 0.75f, true)
         private val liveDevicesLock = Any()
+        private val rescanLock = Any()
+        @Volatile private var rescanInProgress = false
 
         const val ACTION_STOP_SCAN = "ai.venice.btsteal.action.STOP_SCAN"
         const val ACTION_SCAN_STOPPED = "ai.venice.btsteal.action.SCAN_STOPPED"
@@ -61,6 +64,73 @@ class ScanService : LifecycleService() {
 
         fun stop(context: Context) {
             context.startService(Intent(context, ScanService::class.java).setAction(ACTION_STOP_SCAN))
+        }
+
+        fun rescanFor(mac: String, onResult: (BluetoothDevice?) -> Unit) {
+            val address = mac.uppercase()
+            synchronized(rescanLock) {
+                if (rescanInProgress) {
+                    onResult(null)
+                    return
+                }
+                rescanInProgress = true
+            }
+
+            val adapter = BluetoothAdapter.getDefaultAdapter()
+            val scanner = adapter?.bluetoothLeScanner
+            if (scanner == null) {
+                rescanInProgress = false
+                onResult(null)
+                return
+            }
+
+            val handler = Handler(Looper.getMainLooper())
+            var finished = false
+            lateinit var timeout: Runnable
+            val callback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    val device = result.device
+                    if (!device.address.equals(address, ignoreCase = true)) return
+                    finishRescan(device)
+                }
+
+                private fun finishRescan(device: BluetoothDevice) {
+                    if (finished) return
+                    finished = true
+                    handler.removeCallbacks(timeout)
+                    try {
+                        scanner.stopScan(this)
+                    } catch (_: Exception) {
+                    }
+                    rememberDevice(device)
+                    rescanInProgress = false
+                    onResult(device)
+                }
+            }
+            timeout = Runnable {
+                if (finished) return@Runnable
+                finished = true
+                try {
+                    scanner.stopScan(callback)
+                } catch (_: Exception) {
+                }
+                rescanInProgress = false
+                onResult(null)
+            }
+
+            try {
+                val filter = ScanFilter.Builder()
+                    .setDeviceAddress(address)
+                    .build()
+                val settings = ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build()
+                scanner.startScan(listOf(filter), settings, callback)
+                handler.postDelayed(timeout, RESCAN_TIMEOUT_MS)
+            } catch (_: Exception) {
+                rescanInProgress = false
+                onResult(null)
+            }
         }
 
         fun deviceFor(mac: String): BluetoothDevice? = synchronized(liveDevicesLock) {
