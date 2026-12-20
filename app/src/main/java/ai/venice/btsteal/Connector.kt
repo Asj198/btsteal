@@ -45,6 +45,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var takeLinkConnected = false
     private var takeLinkFailed = false
     private var takeGattRetrying = false
+    private var takeStatus62RetryUsed = false
     private var takeLinkTimeout: Runnable? = null
     private var bondingTimeout: Runnable? = null
     private var bondingPoll: Runnable? = null
@@ -150,7 +151,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             return
         }
         try {
-            log("TAKE: type=${device.type}")
+            val transportLabel = when (device.type) {
+                BluetoothDevice.DEVICE_TYPE_LE -> "LE"
+                BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
+                BluetoothDevice.DEVICE_TYPE_CLASSIC -> "classic"
+                else -> "unknown"
+            }
+            log("TAKE: transport=$transportLabel type=${device.type}")
             if (takeBusy) {
                 log("TAKE: busy, ignored")
                 return
@@ -179,23 +186,27 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
             if (target.type != BluetoothDevice.DEVICE_TYPE_LE) {
                 log("TAKE: classic path")
-                takeName = target.name ?: "Unknown speaker"
-                if (!registerBondReceiver(target)) {
-                    finishTakeFailure(target)
-                    return
-                }
-                startClassicBond(target)
+                startClassicBondPath(target)
                 return
             }
 
-            adapter?.cancelDiscovery()
-            ScanService.stop(context)
-            closeGatt()
-            takeLinkConnected = false
-            takeLinkFailed = false
-            takeGattRetrying = false
-
-            startTakeGatt(target, false)
+            val cameFromScan = ScanService.deviceFor(target.address) === target
+            if (!cameFromScan) {
+                log("TAKE: scanInstance=false")
+                ScanService.rescanFor(target.address) { scanDevice ->
+                    val resolved = scanDevice
+                    if (resolved == null) {
+                        log("TAKE: no scan instance for LE address")
+                        val remote = adapter?.getRemoteDevice(target.address) ?: target
+                        beginLeTake(remote)
+                    } else {
+                        log("TAKE: scanInstance=true")
+                        beginLeTake(resolved)
+                    }
+                }
+            } else {
+                beginLeTake(target)
+            }
         } catch (e: Throwable) {
             log("TAKE: crash ${e.message}")
             takeBusy = false
@@ -204,18 +215,74 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         }
     }
 
+    private fun beginLeTake(device: BluetoothDevice) {
+        adapter?.cancelDiscovery()
+        ScanService.stop(context)
+        closeGatt()
+        takeLinkConnected = false
+        takeLinkFailed = false
+        takeGattRetrying = false
+        takeStatus62RetryUsed = false
+        startTakeGatt(device, false)
+    }
+
+    private fun startClassicBondPath(device: BluetoothDevice) {
+        takeName = device.name ?: "Unknown speaker"
+        if (!registerBondReceiver(device)) {
+            finishTakeFailure(device)
+            return
+        }
+        startClassicBond(device)
+    }
+
     private fun startTakeGatt(device: BluetoothDevice, retrying: Boolean) {
         takeGattRetrying = retrying
         takeLinkConnected = false
         takeLinkFailed = false
-        registerBondReceiver(device)
         log("TAKE: connecting GATT over LE")
         val addressType = try {
             BluetoothDevice::class.java.getMethod("getAddressType").invoke(device) as? Int
         } catch (_: Exception) {
             null
         }
-        log("TAKE: addressType=${addressType ?: "unknown"}")
+        if (addressType == null) {
+            log("TAKE: address type unresolved")
+            startClassicBondPath(device)
+            return
+        }
+        if (addressType == 0xFFFF) {
+            log("TAKE: addressType=$addressType")
+            log("TAKE: address type unresolved")
+            startClassicBondPath(device)
+            return
+        }
+        log("TAKE: addressType=$addressType")
+        adapter?.cancelDiscovery()
+        closeGatt()
+        handler.postDelayed({
+            startTakeGattAfterDiscovery(device, retrying)
+        }, 300)
+    }
+
+    private fun startTakeGattAfterDiscovery(device: BluetoothDevice, retrying: Boolean) {
+        val addressType = try {
+            BluetoothDevice::class.java.getMethod("getAddressType").invoke(device) as? Int
+        } catch (_: Exception) {
+            null
+        }
+        if (addressType == null) {
+            log("TAKE: address type unresolved")
+            startClassicBondPath(device)
+            return
+        }
+        if (addressType == 0xFFFF) {
+            log("TAKE: addressType=$addressType")
+            log("TAKE: address type unresolved")
+            startClassicBondPath(device)
+            return
+        }
+        log("TAKE: addressType=$addressType")
+        registerBondReceiver(device)
         try {
             val callback = object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -228,7 +295,16 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             gatt.discoverServices()
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             log("TAKE: GATT disconnected status=$status")
-                            if (!takeLinkConnected) failLeLink(device)
+                            if (!takeLinkConnected) {
+                                if (status == 62 && !takeStatus62RetryUsed) {
+                                    takeStatus62RetryUsed = true
+                                    closeGatt()
+                                    log("TAKE: status 62 retry once immediately")
+                                    handler.post { startTakeGattAfterDiscovery(device, false) }
+                                } else {
+                                    failLeLink(device)
+                                }
+                            }
                         }
                     }
 
