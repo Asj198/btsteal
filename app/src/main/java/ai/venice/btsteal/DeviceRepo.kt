@@ -10,15 +10,19 @@ class DeviceRepo(context: Context) {
         context.applicationContext.getSharedPreferences("btsteal_devices", Context.MODE_PRIVATE)
 
     fun persist(entry: DeviceEntry) {
+        val mac = entry.mac.uppercase()
         val json = JSONObject()
             .put("name", entry.name)
-            .put("mac", entry.mac)
+            .put("mac", mac)
             .put("rssi", entry.rssi)
             .put("lastSeen", entry.lastSeen)
             .put("bonded", entry.bonded)
             .put("transport", entry.transport)
         entry.cod?.let { json.put("cod", it) }
-        prefs.edit().putString(entry.mac, json.toString()).apply()
+        prefs.edit().apply {
+            if (!entry.mac.equals(mac, ignoreCase = false)) remove(entry.mac)
+            putString(mac, json.toString())
+        }.apply()
     }
 
     fun all(): List<DeviceEntry> =
@@ -27,8 +31,8 @@ class DeviceRepo(context: Context) {
             try {
                 val json = JSONObject(value)
                 DeviceEntry(
-                    mac = mac,
-                    name = json.optString("name", mac),
+                    mac = mac.uppercase(),
+                    name = json.optString("name", mac.uppercase()),
                     rssi = json.optInt("rssi", -127),
                     transport = json.optString("transport", "cache")
                         .let { transport ->
@@ -48,7 +52,7 @@ class DeviceRepo(context: Context) {
         }
 
     fun forget(mac: String) {
-        prefs.edit().remove(mac).apply()
+        prefs.edit().remove(mac.uppercase()).apply()
     }
 
     fun macs(): List<String> = all().map { it.mac }.sorted()

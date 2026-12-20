@@ -42,10 +42,10 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var stateReceiver: BroadcastReceiver? = null
     @Volatile private var takeBusy = false
     private var takeName = "Unknown speaker"
-    private var takeLinkConnected = false
-    private var takeLinkFailed = false
-    private var takeGattRetrying = false
-    private var takeStatus62RetryUsed = false
+    @Volatile private var takeLinkConnected = false
+    @Volatile private var takeLinkFailed = false
+    @Volatile private var takeGattRetrying = false
+    @Volatile private var takeStatus62RetryUsed = false
     private var takeLinkTimeout: Runnable? = null
     private var bondingTimeout: Runnable? = null
     private var bondingPoll: Runnable? = null
@@ -143,14 +143,16 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             takeBusy = true
             pairingConfirmationSecurityFailures = 0
             privilegedPermFailureLogged = false
-            val takeNameAtStart = device.name?.takeIf { it.isNotBlank() } ?: "Unknown speaker"
-            takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
-            val initialCachedTwin = findCachedNameTwin(takeNameAtStart, takeVisibleMacs)
-            log("TAKE: name=$takeNameAtStart cachedTwin=${initialCachedTwin?.first ?: "none"}")
-            val connectGranted = if (android.os.Build.VERSION.SDK_INT >= 31) {
-                context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
+            val connectGranted = try {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                } else {
+                    true
+                }
+            } catch (e: SecurityException) {
+                log("TAKE: security exception checking CONNECT permission ${e.message}")
+                takeBusy = false
+                false
             }
             log("TAKE: CONNECT perm=${if (connectGranted) "granted" else "denied"}")
             if (!connectGranted) {
@@ -167,7 +169,16 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 takeBusy = false
                 return@take
             }
+            var terminal = false
             try {
+                val takeNameAtStart = try {
+                    device.name?.takeIf { it.isNotBlank() } ?: "Unknown speaker"
+                } catch (_: SecurityException) {
+                    "Unknown speaker"
+                }
+                takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
+                val initialCachedTwin = findCachedNameTwin(takeNameAtStart, takeVisibleMacs)
+                log("TAKE: name=$takeNameAtStart cachedTwin=${initialCachedTwin?.first ?: "none"}")
                 val transportLabel = when (device.type) {
                     BluetoothDevice.DEVICE_TYPE_LE -> "LE"
                     BluetoothDevice.DEVICE_TYPE_DUAL -> "dual"
@@ -198,6 +209,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                         Thread.sleep(500)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
+                        terminal = true
                         takeBusy = false
                         return@take
                     }
@@ -218,10 +230,14 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 }
 
                 beginLeTake(target)
+            } catch (e: SecurityException) {
+                terminal = true
+                log("TAKE: security exception ${e.message}")
             } catch (e: Throwable) {
+                terminal = true
                 log("TAKE: crash ${e.message}")
-                takeBusy = false
-                return@take
+            } finally {
+                if (terminal) takeBusy = false
             }
         }
     }
@@ -304,6 +320,11 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     }
 
                     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            log("TAKE: services discovery failed status=$status")
+                            failLeLink(device)
+                            return
+                        }
                         val characteristic = gatt.services
                             .flatMap { it.characteristics }
                             .firstOrNull {
@@ -314,7 +335,10 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             requestLeBond(device)
                         } else {
                             log("TAKE: reading device name characteristic")
-                            gatt.readCharacteristic(characteristic)
+                            if (!gatt.readCharacteristic(characteristic)) {
+                                log("TAKE: device name characteristic read rejected")
+                                failLeLink(device)
+                            }
                         }
                     }
 
@@ -431,6 +455,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             !classicBondFallbackStarted &&
                             changed.address == device.address
                         ) {
+                            log("TAKE: speaker refused bonding after BOND_BONDING, likely single-link and busy")
                             classicBondFallbackStarted = true
                             tryClassicLeTwinFallback(changed)
                         }
@@ -1036,6 +1061,11 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.d("BtSteal", "BLE: service discovery failed status=$status")
+                    gatt.close()
+                    return
+                }
                 val services = gatt.services
                 if (services.isEmpty()) {
                     log("BLE: no services discovered")
@@ -1057,7 +1087,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
     fun close() {
         cancelPairingWatchdog()
-        bondingReceiver?.let { context.unregisterReceiver(it) }
+        bondingReceiver?.let { receiver ->
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: IllegalArgumentException) {
+                Log.d("BtSteal", "Bonding receiver already unregistered")
+            }
+        }
         bondingReceiver = null
         stateReceiver?.let {
             try {
@@ -1081,6 +1117,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         log("Pairing: starting with ${device.address}")
         lateinit var receiver: BroadcastReceiver
         receiver = object : BroadcastReceiver() {
+            var bondingSeen = false
             override fun onReceive(ctx: Context, intent: Intent) {
                 val changed = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                 if (changed.address != device.address) return
@@ -1092,8 +1129,13 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             clearBond(receiver)
                             onBonded()
                         } else if (state == BluetoothDevice.BOND_NONE) {
-                            log("Pairing: bond cleared")
+                            if (bondingSeen) {
+                                log("TAKE: speaker refused bonding after BOND_BONDING, likely single-link and busy")
+                            } else {
+                                log("Pairing: bond cleared")
+                            }
                         } else if (state == BluetoothDevice.BOND_BONDING) {
+                            bondingSeen = true
                             postPairingNotification(changed)
                             startPairingWatchdog(changed)
                         }
@@ -1527,6 +1569,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                     } else {
                         addresses.putIfAbsent(mac, "")
                     }
+                    pendingName = null
                 }
             }
             return addresses
@@ -1537,23 +1580,10 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
         private fun extractCacheName(line: String): String? {
             val namedField = Regex(
-                "(?:name|deviceName|alias)\\s*[=:]\\s*[\\\"']?([^,;\\]\\[}\\r\\n\\\"']+)",
+                "(?:^|[,{;\\s\\[\\]])(?:name|alias)\\s*[=:]\\s*[\\\"']?([^,;\\]\\[}\\r\\n\\\"']+)",
                 RegexOption.IGNORE_CASE
             ).find(line)?.groupValues?.getOrNull(1)?.trim()
             if (!namedField.isNullOrBlank()) return namedField
-
-            val bracketed = Regex("\\[([^\\]]+)]\\s*$").find(line)?.groupValues?.getOrNull(1)?.trim()
-            if (!bracketed.isNullOrBlank() && !macRegex.containsMatchIn(bracketed)) return bracketed
-
-            val macMatch = macRegex.find(line)
-            if (macMatch != null) {
-                val beforeMac = line.substring(0, macMatch.range.first).trim()
-                    .trim('-', ':', '(', '[', '|').trim()
-                if (beforeMac.isNotBlank()) return beforeMac
-                val afterMac = line.substring(macMatch.range.last + 1).trim()
-                    .trim('-', ':', '(', '[', '|').trim()
-                if (afterMac.isNotBlank()) return afterMac
-            }
             return null
         }
     }

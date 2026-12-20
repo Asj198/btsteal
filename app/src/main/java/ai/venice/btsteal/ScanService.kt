@@ -22,6 +22,8 @@ import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import ai.venice.btsteal.model.BluetoothCoD
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ScanService : LifecycleService() {
     companion object {
@@ -29,8 +31,7 @@ class ScanService : LifecycleService() {
         private const val RESCAN_TIMEOUT_MS = 3_000L
         private val liveDevices = LinkedHashMap<String, BluetoothDevice>(16, 0.75f, true)
         private val liveDevicesLock = Any()
-        private val rescanLock = Any()
-        @Volatile private var rescanInProgress = false
+        private val rescanInProgress = AtomicBoolean(false)
 
         const val ACTION_STOP_SCAN = "ai.venice.btsteal.action.STOP_SCAN"
         const val ACTION_SCAN_STOPPED = "ai.venice.btsteal.action.SCAN_STOPPED"
@@ -68,24 +69,21 @@ class ScanService : LifecycleService() {
 
         fun rescanFor(mac: String, onResult: (BluetoothDevice?) -> Unit) {
             val address = mac.uppercase()
-            synchronized(rescanLock) {
-                if (rescanInProgress) {
-                    onResult(null)
-                    return
-                }
-                rescanInProgress = true
+            if (!rescanInProgress.compareAndSet(false, true)) {
+                onResult(null)
+                return
             }
 
             val adapter = BluetoothAdapter.getDefaultAdapter()
             val scanner = adapter?.bluetoothLeScanner
             if (scanner == null) {
-                rescanInProgress = false
+                rescanInProgress.set(false)
                 onResult(null)
                 return
             }
 
             val handler = Handler(Looper.getMainLooper())
-            var finished = false
+            val finished = AtomicBoolean(false)
             lateinit var timeout: Runnable
             val callback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -95,26 +93,24 @@ class ScanService : LifecycleService() {
                 }
 
                 private fun finishRescan(device: BluetoothDevice) {
-                    if (finished) return
-                    finished = true
+                    if (!finished.compareAndSet(false, true)) return
                     handler.removeCallbacks(timeout)
                     try {
                         scanner.stopScan(this)
                     } catch (_: Exception) {
                     }
                     rememberDevice(device)
-                    rescanInProgress = false
+                    rescanInProgress.set(false)
                     onResult(device)
                 }
             }
             timeout = Runnable {
-                if (finished) return@Runnable
-                finished = true
+                if (!finished.compareAndSet(false, true)) return@Runnable
                 try {
                     scanner.stopScan(callback)
                 } catch (_: Exception) {
                 }
-                rescanInProgress = false
+                rescanInProgress.set(false)
                 onResult(null)
             }
 
@@ -128,7 +124,7 @@ class ScanService : LifecycleService() {
                 scanner.startScan(listOf(filter), settings, callback)
                 handler.postDelayed(timeout, RESCAN_TIMEOUT_MS)
             } catch (_: Exception) {
-                rescanInProgress = false
+                rescanInProgress.set(false)
                 onResult(null)
             }
         }
@@ -162,7 +158,7 @@ class ScanService : LifecycleService() {
     private var scannerRunning = false
     private var showAllDevices = false
     private val repo by lazy { DeviceRepo(this) }
-    private val publishedRssi = java.util.LinkedHashMap<String, Int>()
+    private val publishedRssi = ConcurrentHashMap<String, Int>()
     private var classicReceiver: BroadcastReceiver? = null
     private val classicDiscoveryRunnable = object : Runnable {
         override fun run() {

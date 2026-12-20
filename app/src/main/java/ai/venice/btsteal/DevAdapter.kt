@@ -1,6 +1,7 @@
 package ai.venice.btsteal
 
 import android.content.Context
+import android.graphics.Typeface
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -42,7 +43,15 @@ class DevAdapter(
                 ?: if ((entry.cod!! and 0x1F00) == BluetoothCoD.MAJOR_AUDIO_VIDEO) "speaker"
                 else entry.transport
         }
-        holder.bond.text = if (entry.bonded) "bonded" else "not bonded"
+        if (entry.bonded) {
+            holder.bond.text = "BONDED"
+            holder.bond.setTextColor(context.getColor(R.color.rssi_on))
+            holder.bond.setTypeface(Typeface.DEFAULT_BOLD)
+        } else {
+            holder.bond.text = "not bonded"
+            holder.bond.setTextColor(context.getColor(R.color.on_surface))
+            holder.bond.setTypeface(Typeface.DEFAULT)
+        }
         holder.bars.progress = rssiBars(entry.rssi)
         holder.itemView.alpha = if (entry.currentlyVisible) 1f else 0.55f
         holder.take.setOnClickListener { onTake(entry) }

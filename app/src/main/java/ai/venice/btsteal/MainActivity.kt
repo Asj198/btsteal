@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingScanStart = false
     private var debouncePending = false
     private var showAllDevices = false
+    private var bondedOnly = false
 
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == 4242) {
@@ -224,18 +225,12 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val commands = listOf(
                 "cmd bluetooth_manager",
-                "cmd bluetooth_manager help",
-                "pm list permissions -g -f | grep BLUETOOTH_PRIVILEGED"
+                "cmd bluetooth_manager help"
             )
             commands.forEach { command ->
                 try {
                     val output = Shell.run(command)
-                    val loggedOutput = if (command.startsWith("pm list permissions")) {
-                        output.lineSequence().take(40).joinToString("\n")
-                    } else {
-                        output
-                    }
-                    mainHandler.post { log("SHELL: $loggedOutput") }
+                    mainHandler.post { log("SHELL: $output") }
                 } catch (e: Throwable) {
                     val message = "SHELL: failed ${e.javaClass.simpleName}: ${e.message}"
                     mainHandler.post { log(message) }
@@ -368,6 +363,7 @@ class MainActivity : AppCompatActivity() {
                 it.transport.equals("BR/EDR", ignoreCase = true) ||
                 BluetoothCoD.isAudioVideo(it.cod)
             }
+            .filter { !bondedOnly || it.bonded }
             .sortedWith(
                 compareByDescending<DeviceEntry> { it.bonded }
                     .thenByDescending { if (it.currentlyVisible) it.rssi else -127 }
@@ -431,6 +427,10 @@ class MainActivity : AppCompatActivity() {
             isCheckable = true
             isChecked = showAllDevices
         }
+        popup.menu.add("Bonded only").apply {
+            isCheckable = true
+            isChecked = bondedOnly
+        }
         popup.setOnMenuItemClickListener { item: MenuItem ->
             when (item.title) {
                 "Shizuku permission" -> Shell.requestPermission(4242)
@@ -444,7 +444,14 @@ class MainActivity : AppCompatActivity() {
                     showAllDevices = !showAllDevices
                     item.isChecked = showAllDevices
                     ScanService.setShowAll(this, showAllDevices)
+                    updateUi()
                     log("Scanning filter: ${if (showAllDevices) "show all devices" else "speakers only"}")
+                }
+                "Bonded only" -> {
+                    bondedOnly = !bondedOnly
+                    item.isChecked = bondedOnly
+                    updateUi()
+                    log("Scanning filter: ${if (bondedOnly) "bonded only" else "all saved/bonded states"}")
                 }
             }
             true

@@ -53,9 +53,16 @@ object Shell {
         }
         if (!finished) {
             process.destroy()
-            return "timeout: $command\n$output"
+            return "exit=?\ntimeout: $command\n$output"
         }
-        return output.toString().ifBlank { "exit=${process.exitValue()}" }
+        val exitCode = try {
+            process.exitValue()
+        } catch (_: IllegalArgumentException) {
+            return "exit=?"
+        } catch (_: IllegalStateException) {
+            return "exit=?"
+        }
+        return output.toString().ifBlank { "exit=$exitCode" }
     }
 
     fun addListener(listener: Shizuku.OnRequestPermissionResultListener) =
