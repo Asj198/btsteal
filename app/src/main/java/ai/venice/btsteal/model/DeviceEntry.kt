@@ -13,6 +13,7 @@ data class DeviceEntry(
 
 object BluetoothCoD {
     const val MAJOR_AUDIO_VIDEO = 0x0400
+    const val MAJOR_WEARABLE = 0x0700
 
     fun isAudioVideo(cod: Int?): Boolean =
         cod == null || (cod and 0x1F00) == MAJOR_AUDIO_VIDEO
@@ -39,8 +40,19 @@ object BluetoothCoD {
     }
 
     fun minorLabel(cod: Int?): String? {
-        if (!isAudioVideo(cod)) return null
-        return when (cod!! and 0xFC) {
+        if (cod == null) return null
+        val minor = cod and 0xFC
+        if ((cod and 0x1F00) == MAJOR_WEARABLE) {
+            return when (minor) {
+                0x04 -> "watch"
+                0x10 -> "pager"
+                0x40 -> "glasses"
+                0x80 -> "helmet"
+                else -> null
+            }
+        }
+        if ((cod and 0x1F00) != MAJOR_AUDIO_VIDEO) return null
+        return when (minor) {
             0x04, 0x08 -> "headset"
             0x14 -> "speaker"
             0x18 -> "headphones"

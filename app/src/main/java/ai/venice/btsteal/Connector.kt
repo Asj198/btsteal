@@ -59,7 +59,9 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     private var classicBondFallbackStarted = false
     private var leBondRetryAt6: Runnable? = null
     private var leBondRetryAt12: Runnable? = null
+    private var pairingBondFallbackPoll: Runnable? = null
     private var takeVisibleMacs: Set<String> = emptySet()
+    private var pairingConfirmationSecurityFailures = 0
     private val repo by lazy { DeviceRepo(context) }
     private val connectedMacs = ConcurrentHashMap<String, Long>()
 
@@ -132,6 +134,10 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     fun take(device: BluetoothDevice) {
+        val takeNameAtStart = device.name?.takeIf { it.isNotBlank() } ?: "Unknown speaker"
+        takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
+        val initialCachedTwin = findCachedNameTwin(takeNameAtStart, takeVisibleMacs)
+        log("TAKE: name=$takeNameAtStart cachedTwin=${initialCachedTwin?.first ?: "none"}")
         val connectGranted = if (android.os.Build.VERSION.SDK_INT >= 31) {
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
         } else {
@@ -163,7 +169,21 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 return
             }
             takeBusy = true
+            pairingConfirmationSecurityFailures = 0
             var target = device
+            if (initialCachedTwin != null) {
+                val cachedAddress = initialCachedTwin.first
+                val cachedDevice = try {
+                    adapter?.getRemoteDevice(cachedAddress)
+                } catch (e: Exception) {
+                    log("TAKE: twin cache lookup threw ${e.javaClass.simpleName}: ${e.message}")
+                    null
+                }
+                if (cachedDevice != null) {
+                    target = cachedDevice
+                    log("TAKE: twin by cache name $cachedAddress")
+                }
+            }
             if (target.type == BluetoothDevice.DEVICE_TYPE_UNKNOWN &&
                 target.bondState != BluetoothDevice.BOND_BONDED
             ) {
@@ -176,7 +196,6 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 target = ScanService.deviceFor(target.address) ?: target
             }
             log("TAKE: ${target.address}")
-            takeVisibleMacs = ScanService.liveDeviceMacs().map { it.uppercase() }.toSet()
 
             if (target.bondState == BluetoothDevice.BOND_BONDED) {
                 log("TAKE: already bonded")
@@ -342,6 +361,25 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                             currentlyVisible = true
                         ))
                         log("TAKE: persisted name $name")
+                        val cachedTwin = findCachedNameTwin(name, takeVisibleMacs)
+                        if (cachedTwin != null && !cachedTwin.first.equals(device.address, ignoreCase = true)) {
+                            val twinDevice = try {
+                                adapter?.getRemoteDevice(cachedTwin.first)
+                            } catch (e: Exception) {
+                                log("TAKE: GATT twin cache lookup threw ${e.javaClass.simpleName}: ${e.message}")
+                                null
+                            }
+                            if (twinDevice != null) {
+                                log("TAKE: twin by cache name ${cachedTwin.first}")
+                                closeGatt()
+                                if (twinDevice.type == BluetoothDevice.DEVICE_TYPE_LE) {
+                                    beginLeTake(twinDevice)
+                                } else {
+                                    startClassicBondPath(twinDevice)
+                                }
+                                return
+                            }
+                        }
                         requestLeBond(device)
                     }
             }
@@ -428,6 +466,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                         log("TAKE: pairing variant=$variant key=$key")
                         cancelPairingWatchdog()
                         respondToPairingRequest(changed, variant, key, "TAKE")
+                        abortBroadcast()
                     }
                 }
             }
@@ -489,26 +528,22 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
     }
 
     private fun tryClassicLeTwinFallback(classicDevice: BluetoothDevice) {
-        val target = repo.all().firstOrNull {
-            it.mac.equals(classicDevice.address, ignoreCase = true)
-        }
-        val targetRssi = target?.rssi ?: -127
-        val twin = repo.all()
-            .asSequence()
-            .filter {
+        val name = classicDevice.name?.takeIf { it.isNotBlank() }
+            ?: takeName.takeIf { it.isNotBlank() }
+            ?: "Unknown speaker"
+        val twinMatch = findCachedNameTwin(name, takeVisibleMacs)
+            ?: repo.all().firstOrNull {
                 it.mac != classicDevice.address &&
-                    it.transport.uppercase() in setOf("LE-ONLY", "LE", "BLE") &&
-                    kotlin.math.abs(it.rssi - targetRssi) <= 10
-            }
-            .maxByOrNull { it.rssi }
-            ?: return
+                    it.name.equals(name, ignoreCase = true)
+            }?.let { it.mac to it.name }
+        val twinAddress = twinMatch?.first ?: return
         val device = try {
-            adapter?.getRemoteDevice(twin.mac)
+            adapter?.getRemoteDevice(twinAddress)
         } catch (e: Exception) {
             log("TAKE: classic bond failed, LE twin lookup threw ${e.javaClass.simpleName}")
             null
         } ?: return
-        log("TAKE: classic bond failed, trying LE twin ${twin.mac}")
+        log("TAKE: classic bond failed, trying LE twin $twinAddress")
         clearBondReceiver()
         closeGatt()
         takeLinkConnected = false
@@ -609,6 +644,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
     private fun clearBondReceiver() {
         cancelPairingWatchdog()
+        pairingBondFallbackPoll?.let { handler.removeCallbacks(it) }
+        pairingBondFallbackPoll = null
         pairingRetryAt10?.let { handler.removeCallbacks(it) }
         pairingRetryAt10 = null
         pairingRetryAt14?.let { handler.removeCallbacks(it) }
@@ -670,23 +707,15 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
 
     private fun cancelPairingUserInput(device: BluetoothDevice) {
         try {
-            device.javaClass
-                .getMethod("cancelPairingUserInput")
-                .invoke(device)
-        } catch (e: SecurityException) {
-            try {
-                val method = device.javaClass.getMethod("cancelPairingUserInput")
-                method.isAccessible = true
-                method.invoke(device)
-            } catch (reflectionError: Throwable) {
-                log("TAKE: cancel threw ${reflectionError.javaClass.simpleName}")
-            }
-        } catch (e: Exception) {
-            log("TAKE: cancel threw ${e.javaClass.simpleName}")
+            val method = BluetoothDevice::class.java.getMethod("cancelPairingUserInput")
+            method.isAccessible = true
+            method.invoke(device)
+        } catch (e: Throwable) {
+            log("TAKE: cancel threw ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
-    private fun postPairingNotification(device: BluetoothDevice) {
+    private fun postPairingNotification(device: BluetoothDevice, tapToPair: Boolean = false) {
         val name = device.name?.takeIf { it.isNotBlank() }
             ?: takeName.takeIf { it.isNotBlank() }
             ?: "Unknown speaker"
@@ -710,8 +739,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
             )
             val notification = NotificationCompat.Builder(context, "btsteal_pairing")
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle("Pairing with $name")
-                .setContentText("Pairing with $name")
+                .setContentTitle(if (tapToPair) "Tap to pair with $name" else "Pairing with $name")
+                .setContentText(if (tapToPair) "Tap to pair with $name" else "Pairing with $name")
                 .setContentIntent(openPending)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)
@@ -720,6 +749,25 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         } catch (e: Exception) {
             log("TAKE: pairing notification failed ${e.javaClass.simpleName}")
         }
+    }
+
+    private fun fallbackPairingNotificationIfNeeded(device: BluetoothDevice) {
+        if (pairingConfirmationSecurityFailures < 2 || pairingBondFallbackPoll != null) return
+        pairingConfirmationSecurityFailures = 0
+        log("TAKE: confirmation unavailable, posting Tap to pair notification")
+        postPairingNotification(device, tapToPair = true)
+        pairingBondFallbackPoll = object : Runnable {
+            override fun run() {
+                if (bondingReceiver == null) return
+                log("TAKE: bondState=${device.bondState}")
+                if (device.bondState == BluetoothDevice.BOND_BONDED) {
+                    pairingBondFallbackPoll = null
+                    return
+                }
+                handler.postDelayed(this, 5_000)
+            }
+        }
+        handler.post(pairingBondFallbackPoll!!)
     }
 
     private fun takeViaA2dp(device: BluetoothDevice, name: String) {
@@ -1091,6 +1139,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                         log("Pairing: pairing variant=$variant key=$key")
                         cancelPairingWatchdog()
                         respondToPairingRequest(changed, variant, key, "Pairing")
+                        abortBroadcast()
                     }
                 }
             }
@@ -1172,15 +1221,12 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         val expectedName = device.name?.takeIf {
             it.isNotBlank() && !it.equals("Unknown speaker", ignoreCase = true)
         }
-        val candidates = mutableListOf<Pair<BluetoothDevice, Int>>()
         var matched = false
         lateinit var receiver: BroadcastReceiver
         receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {
                 if (intent.action != BluetoothDevice.ACTION_FOUND || matched) return
                 val found = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-                val rssi = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE).toInt()
-                candidates.add(found to rssi)
                 val foundName = found.name
                 if (expectedName != null &&
                     !foundName.isNullOrBlank() &&
@@ -1223,19 +1269,7 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 if (matched) return@postDelayed
                 clearClassicTwinReceiver(receiver)
                 localAdapter.cancelDiscovery()
-                val best = candidates
-                    .sortedByDescending { it.second }
-                    .firstOrNull()
-                val twin = if (best == null) {
-                    null
-                } else {
-                    val strongestRssi = best.second
-                    candidates
-                        .filter { strongestRssi - it.second <= 12 }
-                        .maxByOrNull { it.second }
-                        ?.first
-                }
-                onResolved(twin)
+                onResolved(null)
             } catch (e: Throwable) {
                 log("TAKE: crash ${e.message}")
                 clearClassicTwinReceiver(receiver)
@@ -1309,10 +1343,10 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 method.isAccessible = true
                 method.invoke(device, passkey, false)
             } catch (reflectionError: Throwable) {
-                log("TAKE: setPasskey threw ${reflectionError.javaClass.simpleName}")
+                log("TAKE: setPasskey threw ${reflectionError.javaClass.simpleName}: ${reflectionError.message}")
             }
         } catch (e: Exception) {
-            log("TAKE: setPasskey threw ${e.javaClass.simpleName}")
+            log("TAKE: setPasskey threw ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -1320,7 +1354,8 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         try {
             device.setPairingConfirmation(true)
         } catch (e: SecurityException) {
-            log("TAKE: confirm threw ${e.javaClass.simpleName}")
+            log("TAKE: confirm threw ${e.javaClass.simpleName}: ${e.message}")
+            pairingConfirmationSecurityFailures++
             try {
                 val method = device.javaClass.getMethod(
                     "setPairingConfirmation",
@@ -1329,10 +1364,17 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 method.isAccessible = true
                 method.invoke(device, true)
             } catch (reflectionError: Throwable) {
-                log("TAKE: confirm threw ${reflectionError.javaClass.simpleName}")
+                log("TAKE: confirm threw ${reflectionError.javaClass.simpleName}: ${reflectionError.message}")
+                if (reflectionError is SecurityException ||
+                    reflectionError is InvocationTargetException &&
+                    reflectionError.cause is SecurityException
+                ) {
+                    pairingConfirmationSecurityFailures++
+                }
             }
+            fallbackPairingNotificationIfNeeded(device)
         } catch (e: Exception) {
-            log("TAKE: confirm threw ${e.javaClass.simpleName}")
+            log("TAKE: confirm threw ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -1340,16 +1382,16 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
         try {
             device.setPin(pin)
         } catch (e: SecurityException) {
-            log("TAKE: setPin threw ${e.javaClass.simpleName}")
+            log("TAKE: setPin threw ${e.javaClass.simpleName}: ${e.message}")
             try {
                 val method = device.javaClass.getMethod("setPin", ByteArray::class.java)
                 method.isAccessible = true
                 method.invoke(device, pin)
             } catch (reflectionError: Throwable) {
-                log("TAKE: setPin threw ${reflectionError.javaClass.simpleName}")
+                log("TAKE: setPin threw ${reflectionError.javaClass.simpleName}: ${reflectionError.message}")
             }
         } catch (e: Exception) {
-            log("TAKE: setPin threw ${e.javaClass.simpleName}")
+            log("TAKE: setPin threw ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -1504,6 +1546,26 @@ class Connector(private val context: Context, private val log: (String) -> Unit)
                 }
             }
         }
+    }
+
+    private fun findCachedNameTwin(
+        name: String?,
+        visibleMacs: Set<String>
+    ): Pair<String, String>? {
+        if (name.isNullOrBlank() || name.equals("Unknown speaker", ignoreCase = true)) return null
+        val cacheOutput = if (Shell.checkPermission()) {
+            Shell.run("dumpsys bluetooth_manager")
+        } else {
+            ""
+        }
+        val cached = parseCacheAddresses(cacheOutput)
+        return cached.entries.firstOrNull { (address, cachedName) ->
+            address.uppercase() !in visibleMacs &&
+                cachedName.isNotBlank() &&
+                (cachedName.equals(name, ignoreCase = true) ||
+                    cachedName.contains(name, ignoreCase = true) ||
+                    name.contains(cachedName, ignoreCase = true))
+        }?.let { it.key.uppercase() to it.value }
     }
 
     companion object {
